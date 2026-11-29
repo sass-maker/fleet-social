@@ -220,6 +220,8 @@ export async function ensureTargets(
 							publishTargets.connectionId,
 							conns.map((conn) => conn.id)
 						),
+						ne(publishTargets.status, 'published'),
+						isNull(publishTargets.remotePostId),
 						conflictingApproval
 					)
 				)

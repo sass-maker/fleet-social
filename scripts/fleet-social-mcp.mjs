@@ -12,6 +12,7 @@ const approvedDestinationIds = z
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 const dateTime = z.iso.datetime({ offset: true });
 const approvalResult = z.object({
+	reason: z.string().optional(),
 	approval: z.union([
 		z.object({ revision, approvedAt: dateTime, destinationIds: approvedDestinationIds }),
 		z.object({ revision: z.null(), approvedAt: z.null(), destinationIds: z.tuple([]) })
@@ -135,7 +136,9 @@ export function buildFleetSocialMcp({
 				...message(
 					result.approval.revision
 						? 'Draft approval available.'
-						: 'The draft needs approval in Fleet Social.'
+						: result.reason === 'legacy_approval_requires_review'
+							? 'Review and reapprove this legacy draft in Fleet Social before scheduling.'
+							: 'The draft needs approval in Fleet Social.'
 				),
 				structuredContent: result
 			};

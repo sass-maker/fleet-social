@@ -493,26 +493,25 @@ export async function publishTarget(
 				)
 			);
 			if (reason) {
-				await db
-					.update(connections)
-					.set({ status: 'expired', updatedAt: now })
-					.where(eq(connections.id, preConn.id));
-				const parked = await db
-					.update(publishTargets)
-					.set({ status: 'failed', errorMessage: reason, jobId: null, updatedAt: now })
-					.where(
-						and(
-							eq(publishTargets.id, targetId),
-							isNull(publishTargets.remotePostId),
-							inArray(publishTargets.status, ['pending', 'failed'])
+				const expired = await setConnectionStatusIfCurrent(db, preConn, 'expired', now);
+				if (expired) {
+					const parked = await db
+						.update(publishTargets)
+						.set({ status: 'failed', errorMessage: reason, jobId: null, updatedAt: now })
+						.where(
+							and(
+								eq(publishTargets.id, targetId),
+								isNull(publishTargets.remotePostId),
+								inArray(publishTargets.status, ['pending', 'failed'])
+							)
 						)
-					)
-					.returning({ id: publishTargets.id });
-				// A concurrent claim may have moved the row (publishing /
-				// published): only short-circuit when we actually parked it.
-				if (parked.length) {
-					await refreshDraftStatus(db, target.draftId);
-					return { status: 'failed', error: reason };
+						.returning({ id: publishTargets.id });
+					// A concurrent claim may have moved the row (publishing /
+					// published): only short-circuit when we actually parked it.
+					if (parked.length) {
+						await refreshDraftStatus(db, target.draftId);
+						return { status: 'failed', error: reason };
+					}
 				}
 			}
 		}
@@ -599,6 +598,7 @@ export async function publishTarget(
 	});
 	let youtubeUploadStateEnc: string | null = null;
 	let instagramUploadStateEnc: string | null = null;
+	let authSnapshot = conn;
 
 	// Segment-level checkpoint: a Worker abort mid-thread leaves the target
 	// claimed with no attempt summary, and the stale-claim reclaim would then
@@ -714,14 +714,13 @@ export async function publishTarget(
 		let effectiveMeta: typeof meta = meta;
 		let credentialCiphertext = conn.credentialsEncrypted;
 		if (provider.refreshIfNeeded) {
-			workingCreds = await refreshWithStoredRetry(
-				db,
-				env,
-				conn.id,
-				conn.credentialsEncrypted,
-				creds,
-				(c) => provider.refreshIfNeeded!(c, fetchImpl)
+			const refreshed = await refreshWithStoredRetry(db, env, conn, creds, (c) =>
+				provider.refreshIfNeeded!(c, fetchImpl)
 			);
+			workingCreds = refreshed.credentials;
+			effectiveConn = refreshed.sourceConnection;
+			effectiveMeta = parseJson<typeof meta>(effectiveConn.metaJson, {});
+			credentialCiphertext = effectiveConn.credentialsEncrypted;
 			if (JSON.stringify(workingCreds) !== JSON.stringify(creds)) {
 				const saved = await persistCredentialsIfCurrent(
 					db,
@@ -733,6 +732,7 @@ export async function publishTarget(
 				);
 				workingCreds = saved.credentials;
 				effectiveConn = saved.connection;
+				authSnapshot = saved.connection;
 				effectiveMeta = parseJson<typeof meta>(saved.connection.metaJson, {});
 				credentialCiphertext = saved.connection.credentialsEncrypted;
 			}
@@ -756,6 +756,7 @@ export async function publishTarget(
 				);
 				workingCreds = saved.credentials;
 				effectiveConn = saved.connection;
+				authSnapshot = saved.connection;
 				effectiveMeta = parseJson<typeof meta>(saved.connection.metaJson, {});
 				credentialCiphertext = saved.connection.credentialsEncrypted;
 			}
@@ -792,6 +793,7 @@ export async function publishTarget(
 				);
 				await assertApprovedCredentials(db, target, latestConnection, workingCreds);
 				effectiveConn = latestConnection;
+				authSnapshot = latestConnection;
 				effectiveMeta = parseJson<typeof meta>(latestConnection.metaJson, {});
 			}
 			const providerIdentity = approvedProviderIdentity(latestApproval, conn.id);
@@ -945,10 +947,7 @@ export async function publishTarget(
 		// this credential works. Clear a stale `expired`/`error` flag so the
 		// account does not stay stuck behind a manual reconnect.
 		if (conn.status !== 'active') {
-			await db
-				.update(connections)
-				.set({ status: 'active', updatedAt: now })
-				.where(eq(connections.id, conn.id));
+			await setConnectionStatusIfCurrent(db, authSnapshot, 'active', now);
 		}
 
 		await refreshDraftStatus(db, target.draftId);
@@ -956,10 +955,7 @@ export async function publishTarget(
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		if (isAuthFailure(err, message)) {
-			await db
-				.update(connections)
-				.set({ status: 'expired', updatedAt: new Date() })
-				.where(eq(connections.id, target.connectionId));
+			await setConnectionStatusIfCurrent(db, authSnapshot, 'expired', new Date());
 		}
 		const partial = err instanceof PublishPartialError ? err : null;
 		const errorDetail = err instanceof ProviderError ? (err.detail ?? null) : null;
@@ -1074,6 +1070,29 @@ export async function persistCredentialsIfCurrent(
 	return { connection: latest, credentials: latestCredentials };
 }
 
+async function setConnectionStatusIfCurrent(
+	db: AppDb,
+	connection: typeof connections.$inferSelect,
+	status: string,
+	now: Date
+): Promise<boolean> {
+	const updated = await db
+		.update(connections)
+		.set({ status, updatedAt: now })
+		.where(
+			and(
+				eq(connections.id, connection.id),
+				eq(connections.userId, connection.userId),
+				eq(connections.credentialsEncrypted, connection.credentialsEncrypted),
+				eq(connections.metaJson, connection.metaJson),
+				eq(connections.status, connection.status),
+				eq(connections.updatedAt, connection.updatedAt)
+			)
+		)
+		.returning({ id: connections.id });
+	return updated.length > 0;
+}
+
 function connectionCredentialIdentity(
 	platform: string,
 	creds: ConnectionCredentials
@@ -1107,28 +1126,37 @@ function connectionCredentialIdentity(
  * race into a success instead of an "expired" account. A refusal with nothing
  * newer stored is a real one and propagates.
  */
-async function refreshWithStoredRetry(
+export async function refreshWithStoredRetry(
 	db: AppDb,
 	env: AppEnv,
-	connectionId: string,
-	readCiphertext: string,
+	connection: typeof connections.$inferSelect,
 	creds: ConnectionCredentials,
 	refresh: (creds: ConnectionCredentials) => Promise<ConnectionCredentials>
-): Promise<ConnectionCredentials> {
+): Promise<{
+	credentials: ConnectionCredentials;
+	sourceConnection: typeof connections.$inferSelect;
+}> {
 	try {
-		return await refresh(creds);
+		return { credentials: await refresh(creds), sourceConnection: connection };
 	} catch (err) {
 		if (classifyProviderError(err).code !== 'auth') throw err;
 		const latest = await first(
-			db
-				.select({ credentialsEncrypted: connections.credentialsEncrypted })
-				.from(connections)
-				.where(eq(connections.id, connectionId))
+			db.select().from(connections).where(eq(connections.id, connection.id))
 		);
-		if (!latest?.credentialsEncrypted || latest.credentialsEncrypted === readCiphertext) throw err;
-		return refresh(
-			await decryptJson<ConnectionCredentials>(latest.credentialsEncrypted, env.APP_ENCRYPTION_KEY)
-		);
+		if (
+			!latest?.credentialsEncrypted ||
+			latest.credentialsEncrypted === connection.credentialsEncrypted
+		)
+			throw err;
+		return {
+			credentials: await refresh(
+				await decryptJson<ConnectionCredentials>(
+					latest.credentialsEncrypted,
+					env.APP_ENCRYPTION_KEY
+				)
+			),
+			sourceConnection: latest
+		};
 	}
 }
 

@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 import { decryptJson, encryptJson } from '$lib/server/crypto';
 import { first } from '$lib/server/db/client';
@@ -50,6 +50,16 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 	}
 	// Ownership is proven above, so every write carries the owner filter too.
 	const owned = and(eq(connections.id, id), eq(connections.userId, conn.userId));
+	let observedCredentialCiphertext = conn.credentialsEncrypted;
+	const observedWhere = () =>
+		and(
+			owned,
+			eq(connections.credentialsEncrypted, observedCredentialCiphertext),
+			conn.metaJson === null
+				? isNull(connections.metaJson)
+				: eq(connections.metaJson, conn.metaJson),
+			eq(connections.status, conn.status)
+		);
 
 	try {
 		const creds = await decryptJson<ConnectionCredentials>(
@@ -63,7 +73,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 				creds.appPassword || '',
 				creds.pdsHost || 'https://bsky.social'
 			);
-			await locals.db
+			const updated = await locals.db
 				.update(connections)
 				.set({
 					status: 'active',
@@ -76,7 +86,10 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					),
 					updatedAt: new Date()
 				})
-				.where(owned);
+				.where(observedWhere())
+				.returning({ id: connections.id });
+			if (!updated.length)
+				return fail('Account changed while verifying — reload and try again', 409);
 		} else if (conn.platform === 'linkedin') {
 			// Try a refresh first: expired-but-refreshable tokens verify without
 			// forcing a manual reconnect. Auth rejection expires the row;
@@ -88,26 +101,31 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					const refreshed = await refresher(creds);
 					if (refreshed.accessToken && refreshed.accessToken !== creds.accessToken) {
 						checkCreds = refreshed;
-						await locals.db
+						const refreshedCiphertext = await encryptJson(refreshed, locals.env.APP_ENCRYPTION_KEY);
+						const stored = await locals.db
 							.update(connections)
 							.set({
-								credentialsEncrypted: await encryptJson(refreshed, locals.env.APP_ENCRYPTION_KEY),
+								credentialsEncrypted: refreshedCiphertext,
 								updatedAt: new Date()
 							})
-							.where(owned);
+							.where(observedWhere())
+							.returning({ id: connections.id });
+						if (!stored.length)
+							return fail('Account changed while verifying — reload and try again', 409);
+						observedCredentialCiphertext = refreshedCiphertext;
 					}
 				} catch (err) {
 					if ((err as { status?: number } | null)?.status === 401) {
 						await locals.db
 							.update(connections)
 							.set({ status: 'expired', updatedAt: new Date() })
-							.where(owned);
+							.where(observedWhere());
 						return fail('Token expired — reconnect', 401);
 					}
 				}
 			}
 			const info = await linkedinVerify(checkCreds);
-			await locals.db
+			const updated = await locals.db
 				.update(connections)
 				.set({
 					status: 'active',
@@ -116,7 +134,10 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					handle: info.handle || conn.handle,
 					updatedAt: new Date()
 				})
-				.where(owned);
+				.where(observedWhere())
+				.returning({ id: connections.id });
+			if (!updated.length)
+				return fail('Account changed while verifying — reload and try again', 409);
 		} else if (conn.platform === 'threads') {
 			let checkCreds = creds;
 			let expectedCredentialCiphertext = conn.credentialsEncrypted;
@@ -146,13 +167,14 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 							return fail('Account changed while verifying — reload and try again', 409);
 						}
 						expectedCredentialCiphertext = refreshedCiphertext;
+						observedCredentialCiphertext = refreshedCiphertext;
 					}
 				} catch (err) {
 					if ((err as { status?: number } | null)?.status === 401) {
 						await locals.db
 							.update(connections)
 							.set({ status: 'expired', updatedAt: new Date() })
-							.where(owned);
+							.where(observedWhere());
 						return fail('Token expired — reconnect', 401);
 					}
 				}
@@ -184,7 +206,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 				}
 				metaPatch = JSON.stringify({ ...meta, threadsUserId: info.userId });
 			}
-			await locals.db
+			const updated = await locals.db
 				.update(connections)
 				.set({
 					status: 'active',
@@ -209,7 +231,10 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 						eq(connections.metaJson, conn.metaJson),
 						eq(connections.status, conn.status)
 					)
-				);
+				)
+				.returning({ id: connections.id });
+			if (!updated.length)
+				return fail('Account changed while verifying — reload and try again', 409);
 		} else if (conn.platform === 'x') {
 			let checkCreds = creds;
 			const refresher = getProvider('x').refreshIfNeeded;
@@ -218,20 +243,25 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					const refreshed = await refresher(creds);
 					if (refreshed.accessToken && refreshed.accessToken !== creds.accessToken) {
 						checkCreds = refreshed;
-						await locals.db
+						const refreshedCiphertext = await encryptJson(refreshed, locals.env.APP_ENCRYPTION_KEY);
+						const stored = await locals.db
 							.update(connections)
 							.set({
-								credentialsEncrypted: await encryptJson(refreshed, locals.env.APP_ENCRYPTION_KEY),
+								credentialsEncrypted: refreshedCiphertext,
 								updatedAt: new Date()
 							})
-							.where(owned);
+							.where(observedWhere())
+							.returning({ id: connections.id });
+						if (!stored.length)
+							return fail('Account changed while verifying — reload and try again', 409);
+						observedCredentialCiphertext = refreshedCiphertext;
 					}
 				} catch (err) {
 					if ((err as { status?: number } | null)?.status === 401) {
 						await locals.db
 							.update(connections)
 							.set({ status: 'expired', updatedAt: new Date() })
-							.where(owned);
+							.where(observedWhere());
 						return fail('Token expired — reconnect', 401);
 					}
 				}
@@ -243,7 +273,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 				resolvedUsername !== checkCreds.xUsername &&
 				checkCreds.xUserId &&
 				resolvedUsername !== checkCreds.xUserId;
-			await locals.db
+			const updated = await locals.db
 				.update(connections)
 				.set({
 					status: 'active',
@@ -260,7 +290,10 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 						: {}),
 					updatedAt: new Date()
 				})
-				.where(owned);
+				.where(observedWhere())
+				.returning({ id: connections.id });
+			if (!updated.length)
+				return fail('Account changed while verifying — reload and try again', 409);
 		} else if (conn.platform === 'instagram') {
 			const refreshed = await getProvider('instagram').refreshIfNeeded!(creds);
 			const account = await instagramAccount(refreshed);
@@ -278,7 +311,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					),
 					updatedAt: new Date()
 				})
-				.where(owned);
+				.where(observedWhere());
 		} else if (conn.platform === 'youtube') {
 			const refreshed = await getProvider('youtube').refreshIfNeeded!(creds);
 			const channel = await youtubeChannel(refreshed);
@@ -298,7 +331,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					),
 					updatedAt: new Date()
 				})
-				.where(owned);
+				.where(observedWhere());
 		} else if (conn.platform === 'mastodon' && creds.instanceUrl && creds.accessToken) {
 			// Re-normalize + re-block stored instances (fail closed on poisoned rows).
 			const instanceUrl = sanitizeMastodonInstanceUrl(creds.instanceUrl);
@@ -309,7 +342,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 				await locals.db
 					.update(connections)
 					.set({ status: 'expired', updatedAt: new Date() })
-					.where(owned);
+					.where(observedWhere());
 				return fail('Mastodon token expired — reconnect', 401);
 			}
 			if (!res.ok) {
@@ -320,7 +353,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 			await locals.db
 				.update(connections)
 				.set({ status: 'active', updatedAt: new Date() })
-				.where(owned);
+				.where(observedWhere());
 		}
 		return ok({ ok: true, status: 'active' });
 	} catch (err) {
@@ -332,7 +365,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 			await locals.db
 				.update(connections)
 				.set({ status: 'expired', updatedAt: new Date() })
-				.where(owned);
+				.where(observedWhere());
 		}
 		return handleError(err);
 	}

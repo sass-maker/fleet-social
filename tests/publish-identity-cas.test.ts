@@ -5,7 +5,7 @@ import { newId } from '$lib/server/db/client';
 import { createTestDb, TEST_ENV } from '$lib/server/db/test';
 import { connections, drafts, publishTargets, users } from '$lib/server/db/schema';
 import { approvalSnapshot, approveDraft } from '$lib/server/draft-approval';
-import { persistCredentialsIfCurrent } from '$lib/server/publish';
+import { persistCredentialsIfCurrent, refreshWithStoredRetry } from '$lib/server/publish';
 
 it('does not overwrite a reconnect that wins during credential refresh', async () => {
 	const { db, close } = await createTestDb();
@@ -91,6 +91,69 @@ it('does not overwrite a reconnect that wins during credential refresh', async (
 			xUserId: 'account-b',
 			accessToken: 'reconnected-token'
 		});
+	} finally {
+		close();
+	}
+});
+
+it('returns the newer credential snapshot used after a refresh rotation retry', async () => {
+	const { db, close } = await createTestDb();
+	try {
+		const now = new Date();
+		const userId = newId();
+		const connectionId = newId();
+		const original = await encryptJson(
+			{ xUserId: 'account-a', refreshToken: 'old-refresh' },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		await db.insert(users).values({
+			id: userId,
+			email: `${userId}@localhost`,
+			passwordHash: 'x',
+			timezone: 'UTC',
+			createdAt: now,
+			updatedAt: now
+		});
+		await db.insert(connections).values({
+			id: connectionId,
+			userId,
+			platform: 'x',
+			handle: '@owner',
+			credentialsEncrypted: original,
+			metaJson: JSON.stringify({ xUserId: 'account-a' }),
+			status: 'active',
+			createdAt: now,
+			updatedAt: now
+		});
+		const [snapshot] = await db.select().from(connections).where(eq(connections.id, connectionId));
+		const rotated = await encryptJson(
+			{ xUserId: 'account-a', refreshToken: 'current-refresh' },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		let calls = 0;
+		const result = await refreshWithStoredRetry(
+			db,
+			TEST_ENV,
+			snapshot,
+			{ xUserId: 'account-a', refreshToken: 'old-refresh' },
+			async (credentials) => {
+				calls++;
+				if (calls === 1) {
+					await db
+						.update(connections)
+						.set({ credentialsEncrypted: rotated, updatedAt: new Date() })
+						.where(eq(connections.id, connectionId));
+					throw Object.assign(new Error('invalid refresh token'), { status: 401 });
+				}
+				expect(credentials.refreshToken).toBe('current-refresh');
+				return { ...credentials, refreshToken: 'next-refresh', accessToken: 'new-access' };
+			}
+		);
+		expect(result.credentials).toMatchObject({
+			refreshToken: 'next-refresh',
+			accessToken: 'new-access'
+		});
+		expect(result.sourceConnection.credentialsEncrypted).toBe(rotated);
 	} finally {
 		close();
 	}

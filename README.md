@@ -43,7 +43,7 @@ For local code qualification, use `npm ci`, `node scripts/sync-fleet-projects.mj
 <p align="center">
   <a href="https://github.com/deepakness/cogsend/actions/workflows/ci.yml"><img alt="Checks" src="https://img.shields.io/github/actions/workflow/status/deepakness/cogsend/ci.yml?branch=main&label=checks&style=flat-square"></a>
   <a href="https://github.com/deepakness/cogsend/releases"><img alt="Release" src="https://img.shields.io/github/v/release/deepakness/cogsend?style=flat-square"></a>
-  <img alt="Node 22.12 or newer" src="https://img.shields.io/badge/Node-22.12%2B-339933?style=flat-square" />
+  <img alt="Node 22.17 or newer" src="https://img.shields.io/badge/Node-22.17%2B-339933?style=flat-square" />
   <img alt="Cloudflare Workers" src="https://img.shields.io/badge/Cloudflare-Workers-F38020?style=flat-square" />
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square"></a>
 </p>
@@ -65,7 +65,7 @@ https://github.com/user-attachments/assets/4e1e623b-e862-4f70-8b48-b764590834f5
 
 ## Install
 
-Needs Node 22.12+ and a Cloudflare account with Workers, D1 and R2 available. R2
+Needs Node 22.17+ and a Cloudflare account with Workers, D1 and R2 available. R2
 asks for a payment method on file even on the free tier.
 
 ```sh

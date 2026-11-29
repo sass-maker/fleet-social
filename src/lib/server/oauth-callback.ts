@@ -1,11 +1,11 @@
 import { isRedirect, redirect } from '@sveltejs/kit';
 import type { RequestHandler } from '@sveltejs/kit';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, gt, inArray, or } from 'drizzle-orm';
 import type { PlatformId } from '$lib/domain/platforms';
 import { SESSION_COOKIE } from './auth';
 import { encryptJson } from './crypto';
 import { first, newId, parseJson, type AppDb } from './db/client';
-import { connections, oauthPending } from './db/schema';
+import { connections, oauthPending, publishTargets } from './db/schema';
 import type { AppEnv } from './env';
 import { splitOAuthState, verifyOAuthState } from './oauth-state';
 
@@ -34,8 +34,8 @@ export interface OAuthCallbackOptions {
 	/**
 	 * The `meta` key holding the platform's own account id. Reconnecting
 	 * matches on it first, so an account whose handle changed revives its row
-	 * (and history) instead of gaining a duplicate. Rows stored before the id
-	 * was kept still match on the handle.
+	 * (and history) instead of gaining a duplicate. A legacy row without an id
+	 * can match by handle only when it has no open or attempted delivery.
 	 */
 	accountIdKey?: string;
 	complete(input: {
@@ -47,8 +47,8 @@ export interface OAuthCallbackOptions {
 }
 
 /**
- * The stored row for this account: by the platform's account id when both
- * sides have one, otherwise by handle, as it always matched.
+ * The stored row for this account. A known provider id is authoritative; a
+ * handle cannot safely merge two accounts when either side has an id.
  */
 export function findExistingConnection<
 	T extends { handle: string | null; metaJson: string | null }
@@ -58,8 +58,65 @@ export function findExistingConnection<
 			(c) => parseJson<Record<string, unknown>>(c.metaJson, {})[accountIdKey] === accountId
 		);
 		if (byId) return byId;
+		return candidates.find(
+			(c) =>
+				!parseJson<Record<string, unknown>>(c.metaJson, {})[accountIdKey] &&
+				(c.handle ?? '') === handle
+		);
 	}
-	return candidates.find((c) => (c.handle ?? '') === handle);
+	return candidates.find((c) => {
+		const storedId = accountIdKey
+			? parseJson<Record<string, unknown>>(c.metaJson, {})[accountIdKey]
+			: undefined;
+		return !storedId && (c.handle ?? '') === handle;
+	});
+}
+
+export async function hasPotentialDeliveryForConnection(db: AppDb, connectionId: string) {
+	return Boolean(
+		await first(
+			db
+				.select({ id: publishTargets.id })
+				.from(publishTargets)
+				.where(
+					and(
+						eq(publishTargets.connectionId, connectionId),
+						or(
+							gt(publishTargets.attemptCount, 0),
+							inArray(publishTargets.status, [
+								'pending',
+								'scheduled',
+								'failed',
+								'publishing',
+								'uncertain'
+							])
+						)
+					)
+				)
+		)
+	);
+}
+
+export async function updateConnectionIfSnapshot(
+	db: AppDb,
+	observed: typeof connections.$inferSelect,
+	data: Partial<typeof connections.$inferInsert>
+): Promise<typeof connections.$inferSelect | null> {
+	const changed = await db
+		.update(connections)
+		.set(data)
+		.where(
+			and(
+				eq(connections.id, observed.id),
+				eq(connections.userId, observed.userId),
+				eq(connections.credentialsEncrypted, observed.credentialsEncrypted),
+				eq(connections.metaJson, observed.metaJson),
+				eq(connections.status, observed.status),
+				eq(connections.updatedAt, observed.updatedAt)
+			)
+		)
+		.returning();
+	return changed[0] ?? null;
 }
 
 /**
@@ -128,14 +185,25 @@ export function createOAuthCallback(opts: OAuthCallbackOptions): RequestHandler 
 							: [])
 					)
 				);
-			const existing = findExistingConnection(
+			let existing = findExistingConnection(
 				candidates,
 				exchanged.handle || '',
 				opts.accountIdKey ? exchanged.meta[opts.accountIdKey] : undefined,
 				opts.accountIdKey
 			);
+			if (
+				existing &&
+				opts.accountIdKey &&
+				typeof exchanged.meta[opts.accountIdKey] === 'string' &&
+				exchanged.meta[opts.accountIdKey] &&
+				!parseJson<Record<string, unknown>>(existing.metaJson, {})[opts.accountIdKey] &&
+				(await hasPotentialDeliveryForConnection(locals.db, existing.id))
+			) {
+				existing = undefined;
+			}
 			if (existing) {
-				await locals.db.update(connections).set(data).where(eq(connections.id, existing.id));
+				if (!(await updateConnectionIfSnapshot(locals.db, existing, data)))
+					throw new Error('Account changed during reconnect; try connecting again');
 			} else {
 				await locals.db.insert(connections).values({
 					id: newId(),

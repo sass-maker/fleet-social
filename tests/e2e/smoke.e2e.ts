@@ -376,6 +376,26 @@ test('scheduled publishing card explains the tick and mints a token', async () =
 		headers: { Authorization: 'Bearer invalid' }
 	});
 	expect(invalidTick.status()).toBe(401);
+	for (const response of [
+		await external.post('/api/targets/not-a-target/cancel', {
+			headers: { Authorization: 'Bearer invalid' }
+		}),
+		await external.post('/api/drafts/not-a-draft/duplicate', {
+			headers: { Authorization: 'Bearer invalid' }
+		}),
+		await external.delete('/api/drafts/not-a-draft/media', {
+			headers: { Authorization: 'Bearer invalid' }
+		}),
+		await external.post('/api/scheduler/test', {
+			headers: { Authorization: 'Bearer invalid' }
+		})
+	]) {
+		expect(response.status(), await response.text()).toBe(401);
+	}
+	const crossOriginCookieRequest = await page.request.post('/api/targets/not-a-target/cancel', {
+		headers: { Origin: 'https://attacker.example' }
+	});
+	expect(crossOriginCookieRequest.status()).toBe(403);
 	await external.dispose();
 
 	await page.getByRole('button', { name: 'I have saved it' }).click();

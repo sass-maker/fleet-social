@@ -89,6 +89,56 @@ describe('ensureTargets', () => {
 		});
 	});
 
+	it('skips completed rows before enforcing an earlier-attempt approval pin', async () => {
+		const now = new Date();
+		const publishedConnectionId = newId();
+		await db.insert(connections).values({
+			id: publishedConnectionId,
+			userId,
+			platform: 'mastodon',
+			handle: 'published@mastodon.test',
+			instanceUrl: 'https://mastodon.test',
+			credentialsEncrypted: await encryptJson({ accessToken: 't2' }, TEST_ENV.APP_ENCRYPTION_KEY),
+			metaJson: '{}',
+			status: 'active',
+			createdAt: now,
+			updatedAt: now
+		});
+		await db.insert(publishTargets).values({
+			id: newId(),
+			draftId,
+			connectionId: publishedConnectionId,
+			status: 'published',
+			remotePostId: 'already-published',
+			approvalRevision: 'legacy-revision',
+			attemptCount: 1,
+			createdAt: now,
+			updatedAt: now
+		});
+		const rows = await ensureTargets(
+			db,
+			draftId,
+			[
+				{
+					id: publishedConnectionId,
+					platform: 'mastodon',
+					handle: 'u@mastodon.test',
+					displayName: null,
+					status: 'active'
+				}
+			],
+			'now',
+			null,
+			now,
+			'new-revision'
+		);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			alreadyPublished: true,
+			target: { approvalRevision: 'legacy-revision' }
+		});
+	});
+
 	afterAll(() => close());
 
 	it('reuses a failed target instead of inserting a sibling', async () => {

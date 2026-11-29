@@ -1,7 +1,14 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, exists, gt, inArray, or } from 'drizzle-orm';
 import { isFleetProjectId } from '$lib/domain/fleet-projects';
 import { first, type AppDb } from './db/client';
-import { connections, draftMedia, drafts, draftVariants } from './db/schema';
+import {
+	connections,
+	draftMedia,
+	drafts,
+	draftVariants,
+	publishAttempts,
+	publishTargets
+} from './db/schema';
 
 function selectedIds(raw: string | null): string[] {
 	try {
@@ -202,10 +209,33 @@ export async function approveDraftSnapshot(
 ) {
 	if (!snapshot || snapshot.draft.userId !== userId) return null;
 	if (!(await approvalDestinationsAreActive(db, userId, snapshot.destinations))) return null;
+	const legacyCheckpoint =
+		snapshot.draft.approvalHash === snapshot.legacyHash
+			? await first(
+					db
+						.select({ id: publishTargets.id })
+						.from(publishTargets)
+						.where(
+							and(
+								eq(publishTargets.draftId, draftId),
+								eq(publishTargets.approvalRevision, snapshot.legacyHash),
+								or(
+									gt(publishTargets.attemptCount, 0),
+									exists(
+										db
+											.select({ id: publishAttempts.id })
+											.from(publishAttempts)
+											.where(eq(publishAttempts.publishTargetId, publishTargets.id))
+									)
+								)
+							)
+						)
+				)
+			: null;
 	const approvedAt = new Date();
 	const updated = await db
 		.update(drafts)
-		.set({ approvalHash: snapshot.hash, approvedAt })
+		.set({ approvalHash: legacyCheckpoint ? snapshot.legacyHash : snapshot.hash, approvedAt })
 		.where(
 			and(
 				eq(drafts.id, draftId),

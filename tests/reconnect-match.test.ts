@@ -12,7 +12,7 @@ describe('findExistingConnection', () => {
 		expect(findExistingConnection(rows, '@new_name', '42', 'xUserId')?.id).toBe('a');
 	});
 
-	it('falls back to the handle for rows stored without the id', () => {
+	it('uses the handle when the existing row has no provider identity', () => {
 		expect(findExistingConnection(rows, '@legacy', '99', 'xUserId')?.id).toBe('legacy');
 	});
 
@@ -29,5 +29,6 @@ describe('findExistingConnection', () => {
 	it('tolerates unreadable meta', () => {
 		const broken = [{ id: 'x', handle: '@h', metaJson: 'not json' }];
 		expect(findExistingConnection(broken, '@h', '42', 'xUserId')?.id).toBe('x');
+		expect(findExistingConnection(broken, '@h', undefined, 'xUserId')?.id).toBe('x');
 	});
 });

@@ -18,6 +18,7 @@ import { POST as duplicatePOST } from '../src/routes/api/drafts/[id]/duplicate/+
 import { publishTarget } from '$lib/server/publish';
 import { POST as schedulePOST } from '../src/routes/api/drafts/[id]/schedule/+server';
 import { ensureTargets, scheduleApprovedTargetsAtomically } from '$lib/server/publish-plan';
+import { currentApproval } from '$lib/server/planner';
 
 describe('draft selected accounts', () => {
 	let db: AppDb;
@@ -271,6 +272,7 @@ describe('draft selected accounts', () => {
 			connectionId: connA,
 			status: 'scheduled',
 			scheduledFor: staleAttemptAt,
+			approvalRevision: legacyRevision,
 			attemptCount: 1,
 			createdAt: staleAttemptAt,
 			updatedAt: staleAttemptAt
@@ -280,6 +282,9 @@ describe('draft selected accounts', () => {
 			.from(publishTargets)
 			.where(eq(publishTargets.id, targetId));
 		expect(insertedTarget).toMatchObject({ status: 'scheduled', attemptCount: 1, jobId: null });
+		await approveDraft(db, id, userId);
+		const reapproved = await db.select().from(drafts).where(eq(drafts.id, id));
+		expect(reapproved[0].approvalHash).toBe(legacyRevision);
 		const [connection] = await db.select().from(connections).where(eq(connections.id, connA));
 		const resumed = await ensureTargets(
 			db,
@@ -547,6 +552,16 @@ describe('draft selected accounts', () => {
 		expect(approval.approvedAt).toBeTruthy();
 		expect(approval.destinationIds).toEqual([connA]);
 		expect(await (await readApproval(['schedule'])).json()).toEqual(approvedBody);
+		const snapshot = await approvalSnapshot(db, id);
+		await db.update(drafts).set({ approvalHash: snapshot!.legacyHash }).where(eq(drafts.id, id));
+		expect(await currentApproval(db, id)).toBe(true);
+		expect((await (await readApproval(['read'])).json()).approval.revision).toBe(
+			snapshot!.legacyHash
+		);
+		expect(await (await readApproval(['schedule'])).json()).toMatchObject({
+			approval: { revision: null, destinationIds: [] },
+			reason: 'legacy_approval_requires_review'
+		});
 		expect(
 			(
 				await draftGET({

@@ -63,8 +63,10 @@ export default {
 			Boolean(request.headers.get('x-cogsend-scheduler')?.trim());
 		const knownMachineMutation =
 			(request.method === 'POST' && /^\\/api\\/internal\\/(tick|publish)\\/?$/.test(pathname)) ||
-			(request.method === 'POST' && /^\\/api\\/targets\\/[^/]+\\/(retry|reschedule)$/.test(pathname)) ||
-			(request.method === 'DELETE' && /^\\/api\\/drafts\\/[^/]+$/.test(pathname));
+			(request.method === 'POST' && /^\\/api\\/scheduler\\/test$/.test(pathname)) ||
+			(request.method === 'POST' && /^\\/api\\/targets\\/[^/]+\\/(cancel|retry|reschedule)$/.test(pathname)) ||
+			(request.method === 'POST' && /^\\/api\\/drafts\\/[^/]+\\/duplicate$/.test(pathname)) ||
+			(request.method === 'DELETE' && /^\\/api\\/drafts\\/[^/]+(?:\\/media)?$/.test(pathname));
 		if (bodyless && knownMachineMutation && machineAuth && !request.headers.has('Cookie')) {
 			const headers = new Headers(request.headers);
 			headers.set('Content-Type', 'application/json');

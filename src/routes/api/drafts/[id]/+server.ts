@@ -6,7 +6,8 @@ import { first } from '$lib/server/db/client';
 import {
 	approvalDestinationsAreActive,
 	approvalSnapshot,
-	approvedRevision
+	approvedRevision,
+	identityBoundRevision
 } from '$lib/server/draft-approval';
 import { draftMedia, drafts, publishTargets } from '$lib/server/db/schema';
 import { loadOwnedDraft } from '$lib/server/draft-record';
@@ -30,6 +31,9 @@ export const GET: RequestHandler = async ({ params, locals, url }) => {
 			if (!owned) return fail('Not found', 404);
 			const snapshot = await approvalSnapshot(locals.db, params.id);
 			const revision = approvedRevision(snapshot);
+			const scheduleOnly =
+				locals.apiKeyScopes?.length === 1 && locals.apiKeyScopes[0] === 'schedule';
+			const receiptRevision = scheduleOnly ? identityBoundRevision(snapshot) : revision;
 			if (
 				snapshot &&
 				revision &&
@@ -37,10 +41,11 @@ export const GET: RequestHandler = async ({ params, locals, url }) => {
 			) {
 				return ok({
 					approval: {
-						revision,
-						approvedAt: snapshot.draft.approvedAt,
-						destinationIds: snapshot.destinations
-					}
+						revision: receiptRevision,
+						approvedAt: receiptRevision ? snapshot.draft.approvedAt : null,
+						destinationIds: receiptRevision ? snapshot.destinations : []
+					},
+					...(scheduleOnly && !receiptRevision ? { reason: 'legacy_approval_requires_review' } : {})
 				});
 			}
 			return ok({ approval: { revision: null, approvedAt: null, destinationIds: [] } });

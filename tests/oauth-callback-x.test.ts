@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { decryptJson, encryptSecret } from '$lib/server/crypto';
+import { decryptJson, encryptJson, encryptSecret } from '$lib/server/crypto';
 import { newId, type AppDb } from '$lib/server/db/client';
 import { connections, oauthPending, users } from '$lib/server/db/schema';
 import { createTestDb, TEST_ENV } from '$lib/server/db/test';
@@ -8,6 +8,7 @@ import { bindOAuthState } from '$lib/server/oauth-state';
 import { packXPendingSecret } from '$lib/server/providers/x';
 import type { ConnectionCredentials } from '$lib/server/providers/types';
 import { GET as xCallback } from '../src/routes/api/connections/x/callback/+server';
+import { updateConnectionIfSnapshot } from '$lib/server/oauth-callback';
 
 async function redirected(call: () => unknown): Promise<{ status: number; location: string }> {
 	try {
@@ -44,11 +45,11 @@ describe('x oauth callback', () => {
 		close();
 	});
 
-	async function seedPending() {
+	async function seedPending(ownerId = userId) {
 		const pendingId = newId();
 		await db.insert(oauthPending).values({
 			id: pendingId,
-			userId,
+			userId: ownerId,
 			instanceUrl: 'x',
 			clientId: 'x-client-id',
 			clientSecretEnc: await encryptSecret(
@@ -117,6 +118,57 @@ describe('x oauth callback', () => {
 		expect(creds.xUsername).toBe('xuser');
 	});
 
+	it('keeps a different known account with the same handle on its own row', async () => {
+		const now = new Date();
+		const isolatedUserId = newId();
+		await db.insert(users).values({
+			id: isolatedUserId,
+			email: `${isolatedUserId}@localhost`,
+			passwordHash: 'x',
+			timezone: 'UTC',
+			createdAt: now,
+			updatedAt: now
+		});
+		const originalId = newId();
+		const originalCiphertext = await encryptJson(
+			{ accessToken: 'original-account-token', xUserId: '42' },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		await db.insert(connections).values({
+			id: originalId,
+			userId: isolatedUserId,
+			platform: 'x',
+			handle: '@xuser',
+			credentialsEncrypted: originalCiphertext,
+			metaJson: JSON.stringify({ xUserId: '42' }),
+			status: 'active',
+			createdAt: now,
+			updatedAt: now
+		});
+		const pendingId = await seedPending(isolatedUserId);
+		const state = await bindOAuthState({
+			secret: TEST_ENV.AUTH_SECRET!,
+			pendingId,
+			sessionId: 'sess-x'
+		});
+		vi.stubGlobal('fetch', xFetch());
+		const url = new URL(
+			`http://localhost/api/connections/x/callback?code=CODE&state=${encodeURIComponent(state)}`
+		);
+		await redirected(() =>
+			xCallback({
+				url,
+				locals: { db, env: TEST_ENV },
+				cookies: { get: () => 'sess-x' }
+			} as never)
+		);
+		const rows = await db.select().from(connections).where(eq(connections.userId, isolatedUserId));
+		expect(rows).toHaveLength(2);
+		const original = rows.find((row) => row.id === originalId)!;
+		expect(original.credentialsEncrypted).toBe(originalCiphertext);
+		expect(JSON.parse(original.metaJson)).toEqual({ xUserId: '42' });
+	});
+
 	it('rejects a state bound to another session', async () => {
 		const pendingId = await seedPending();
 		const state = await bindOAuthState({
@@ -137,6 +189,45 @@ describe('x oauth callback', () => {
 		);
 		expect(out.status).toBe(302);
 		expect(out.location).toContain('oauth_expired');
+	});
+
+	it('rejects a reconnect write after another reconnect changed the observed row', async () => {
+		const now = new Date();
+		const id = newId();
+		const originalCiphertext = await encryptJson(
+			{ accessToken: 'first', xUserId: '42' },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		await db.insert(connections).values({
+			id,
+			userId,
+			platform: 'x',
+			handle: '@owner',
+			credentialsEncrypted: originalCiphertext,
+			metaJson: JSON.stringify({ xUserId: '42' }),
+			status: 'active',
+			createdAt: now,
+			updatedAt: now
+		});
+		const [observed] = await db.select().from(connections).where(eq(connections.id, id));
+		const winner = await encryptJson(
+			{ accessToken: 'winner', xUserId: '42' },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		await db
+			.update(connections)
+			.set({ credentialsEncrypted: winner, updatedAt: new Date(now.getTime() + 1) })
+			.where(eq(connections.id, id));
+		const delayed = await updateConnectionIfSnapshot(db, observed, {
+			credentialsEncrypted: await encryptJson(
+				{ accessToken: 'stale', xUserId: '42' },
+				TEST_ENV.APP_ENCRYPTION_KEY
+			),
+			updatedAt: new Date()
+		});
+		expect(delayed).toBeNull();
+		const [after] = await db.select().from(connections).where(eq(connections.id, id));
+		expect(after.credentialsEncrypted).toBe(winner);
 	});
 
 	it('refuses a pending row that belongs to another provider', async () => {
@@ -174,6 +265,6 @@ describe('x oauth callback', () => {
 		// No Threads credentials smuggled into a connection row; only the X row
 		// the earlier case created.
 		expect(conns.filter((c) => c.platform === 'threads')).toHaveLength(0);
-		expect(conns.filter((c) => c.platform === 'x')).toHaveLength(1);
+		expect(conns.filter((c) => c.platform === 'x')).toHaveLength(2);
 	});
 });

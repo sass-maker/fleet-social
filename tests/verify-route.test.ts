@@ -187,4 +187,39 @@ describe('POST /api/connections/[id]/verify — session only, gate before write'
 		expect(credentials.threadsUserId).toBe('verified-id');
 		vi.unstubAllGlobals();
 	});
+
+	it('does not expire replacement credentials after a delayed Threads refresh rejection', async () => {
+		const conn = await addConnection(ownerId, {
+			platform: 'threads',
+			credentialsEncrypted: await encryptJson(
+				{ accessToken: 'old-token', threadsUserId: 'same-account', expiresAt: Date.now() - 60_000 },
+				TEST_ENV.APP_ENCRYPTION_KEY
+			)
+		});
+		const replacement = await encryptJson(
+			{ accessToken: 'replacement-token', threadsUserId: 'same-account' },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL) => {
+				if (String(input).includes('refresh_access_token')) {
+					await db
+						.update(connections)
+						.set({ credentialsEncrypted: replacement, updatedAt: new Date() })
+						.where(eq(connections.id, conn));
+					return Response.json({ error: { message: 'expired' } }, { status: 401 });
+				}
+				return Response.json({ id: 'same-account', username: 'owner' });
+			})
+		);
+
+		const res = await verify(conn);
+		expect(res.status).toBe(401);
+		expect(await statusOf(conn)).toMatchObject({
+			status: 'active',
+			credentialsEncrypted: replacement
+		});
+		vi.unstubAllGlobals();
+	});
 });
