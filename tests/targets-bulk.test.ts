@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { connections, drafts, publishTargets, users } from '$lib/server/db/schema';
+import { connections, drafts, publishAttempts, publishTargets, users } from '$lib/server/db/schema';
 import { newId, type AppDb } from '$lib/server/db/client';
 import { createTestDb } from '$lib/server/db/test';
 import { POST as bulkPOST } from '../src/routes/api/targets/bulk/+server';
@@ -204,6 +204,65 @@ describe('POST /api/targets/bulk', () => {
 			.from(publishTargets)
 			.where(eq(publishTargets.id, staleTargetId));
 		expect(unchanged).toMatchObject({ status: 'failed', approvalRevision: originalRevision });
+	});
+
+	it('requires reconciliation before bulk reuse of an unpinned historical checkpoint', async () => {
+		const now = new Date();
+		const historicalDraftId = newId();
+		await db.insert(drafts).values({
+			id: historicalDraftId,
+			userId,
+			projectId: 'codevetter',
+			selectedConnectionIds: JSON.stringify([connA]),
+			baseBody: 'approved checkpoint',
+			status: 'failed',
+			createdAt: now,
+			updatedAt: now
+		});
+		await approveTestTargets(db, historicalDraftId, [connA]);
+		const targetId = newId();
+		await db.insert(publishTargets).values({
+			id: targetId,
+			draftId: historicalDraftId,
+			connectionId: connA,
+			status: 'failed',
+			attemptCount: 1,
+			approvalRevision: null,
+			createdAt: now,
+			updatedAt: now
+		});
+		await db.insert(publishAttempts).values({
+			id: newId(),
+			publishTargetId: targetId,
+			startedAt: now,
+			finishedAt: now,
+			responseSummary: JSON.stringify({ segmentIds: ['old-segment'], checkpoint: true })
+		});
+		await db
+			.update(drafts)
+			.set({ baseBody: 'newly approved content' })
+			.where(eq(drafts.id, historicalDraftId));
+		await approveTestTargets(db, historicalDraftId, [connA]);
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: null })
+			.where(eq(publishTargets.id, targetId));
+
+		for (const op of ['retry', 'reschedule'] as const) {
+			const response = await call(userId, {
+				op,
+				ids: [targetId],
+				...(op === 'reschedule' ? { runAt: new Date(Date.now() + 60_000).toISOString() } : {})
+			});
+			const body = (await response.json()) as { results: { ok: boolean; error?: string }[] };
+			expect(body.results[0]).toMatchObject({ ok: false });
+			expect(body.results[0].error).toMatch(/unpinned attempts.*reconcile/i);
+		}
+		const [unchanged] = await db
+			.select()
+			.from(publishTargets)
+			.where(eq(publishTargets.id, targetId));
+		expect(unchanged).toMatchObject({ status: 'failed', attemptCount: 1, approvalRevision: null });
 	});
 
 	it('reschedules every id in one request', async () => {

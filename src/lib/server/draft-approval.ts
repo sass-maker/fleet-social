@@ -1,6 +1,6 @@
 import { and, eq, exists, gt, inArray, or } from 'drizzle-orm';
 import { isFleetProjectId } from '$lib/domain/fleet-projects';
-import { batchQueries, first, type AppDb } from './db/client';
+import { batchQueries, chunkIds, first, type AppDb } from './db/client';
 import {
 	connections,
 	draftMedia,
@@ -55,7 +55,10 @@ export async function approvalSnapshots(db: AppDb, draftIds: string[]) {
 		...new Set(draftRows.flatMap((draft) => selectedIds(draft.selectedConnectionIds)))
 	];
 	if (destinationIds.length) {
-		const rows = await db.select().from(connections).where(inArray(connections.id, destinationIds));
+		const rows = [];
+		for (const chunk of chunkIds(destinationIds)) {
+			rows.push(...(await db.select().from(connections).where(inArray(connections.id, chunk))));
+		}
 		for (const row of rows) connectionsById.set(row.id, row);
 	}
 	const byDraft = new Map<string, Awaited<ReturnType<typeof approvalSnapshot>>>();
@@ -180,12 +183,62 @@ export function approvedRevision(
 		: null;
 }
 
+export async function recordedDeliveryAttempts(
+	db: AppDb,
+	target: { id: string; attemptCount: number }
+): Promise<boolean> {
+	if (target.attemptCount > 0) return true;
+	return Boolean(
+		await first(
+			db
+				.select({ id: publishAttempts.id })
+				.from(publishAttempts)
+				.where(eq(publishAttempts.publishTargetId, target.id))
+		)
+	);
+}
+
+export function manualResumeRevision(
+	snapshot: Awaited<ReturnType<typeof approvalSnapshot>>,
+	target: { approvalRevision: string | null },
+	hasAttempts: boolean
+): { revision: string | null; error: string | null } {
+	const revision = approvedRevision(snapshot);
+	if (!revision)
+		return { revision: null, error: 'Review and approve this saved draft before publishing' };
+	if (target.approvalRevision && target.approvalRevision !== revision) {
+		return {
+			revision: null,
+			error: 'The draft approval changed. Review and reconcile this delivery before retrying'
+		};
+	}
+	if (
+		!target.approvalRevision &&
+		hasAttempts &&
+		snapshot &&
+		(snapshot.draft.approvalHash !== snapshot.legacyHash || revision !== snapshot.legacyHash)
+	) {
+		return {
+			revision: null,
+			error:
+				'This delivery has unpinned attempts. Reconcile it in Posts before retrying or rescheduling'
+		};
+	}
+	return { revision, error: null };
+}
+
 export function identityBoundRevision(
 	snapshot: Awaited<ReturnType<typeof approvalSnapshot>>
 ): string | null {
 	return snapshot?.draft.approvedAt && snapshot.draft.approvalHash === snapshot.hash
 		? snapshot.hash
 		: null;
+}
+
+export function allowsLegacyManualResume(
+	snapshot: Awaited<ReturnType<typeof approvalSnapshot>>
+): boolean {
+	return Boolean(snapshot && snapshot.draft.approvalHash === snapshot.legacyHash);
 }
 
 export async function approvalProblem(

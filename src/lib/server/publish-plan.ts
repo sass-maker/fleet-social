@@ -14,7 +14,7 @@ import {
 } from 'drizzle-orm';
 import type { InferSelectModel } from 'drizzle-orm';
 import { STALE_CLAIM_MS, isFreshPublishing } from '$lib/domain/due-jobs';
-import { first, newId, type AppDb } from './db/client';
+import { batchSql, first, newId, type AppDb } from './db/client';
 import { draftVariants, publishAttempts, publishTargets } from './db/schema';
 
 export type ConnectionRow = {
@@ -50,7 +50,6 @@ const PROVIDER_ID_KEYS: Record<string, string> = {
 function providerDestinationKey(connection: {
 	platform: string;
 	instanceUrl: string | null;
-	handle: string | null;
 	metaJson: string | null;
 }): string {
 	let meta: Record<string, unknown> = {};
@@ -61,12 +60,13 @@ function providerDestinationKey(connection: {
 	}
 	const idKey = PROVIDER_ID_KEYS[connection.platform];
 	const providerId = idKey ? meta[idKey] : null;
+	if (typeof providerId !== 'string' || !providerId.trim()) {
+		throw Object.assign(new Error('Reconnect and verify every destination before MCP scheduling'), {
+			status: 409
+		});
+	}
 	const instance = connection.platform === 'mastodon' ? (connection.instanceUrl ?? '') : '';
-	const account =
-		typeof providerId === 'string' && providerId
-			? `id:${providerId}`
-			: `handle:${(connection.handle ?? '').trim().replace(/^@/, '').toLowerCase()}`;
-	return `${connection.platform}\u0000${instance}\u0000${account}`;
+	return `${connection.platform}\u0000${instance}\u0000id:${providerId.trim()}`;
 }
 
 function timeMs(value: Date | string | number | null | undefined): number {
@@ -434,7 +434,7 @@ export async function scheduleApprovedTargetsAtomically(
 			AND NOT EXISTS (SELECT 1 FROM publish_attempts pa WHERE pa.publish_target_id = pt.id)
 		)
 	)`;
-	const result = await db.all(sql`
+	const targetWrite = sql`
 		WITH requested(id, connection_id, connection_user_id, platform, variant_id, meta_json, handle, instance_url) AS (
 			VALUES ${values}
 		)
@@ -476,8 +476,28 @@ export async function scheduleApprovedTargetsAtomically(
 				SELECT 1 FROM publish_attempts pa WHERE pa.publish_target_id = publish_targets.id
 			)
 		RETURNING *
-	`);
-	if (result.length !== input.conns.length) {
+	`;
+	const connectionIds = rows.map((row) => row.connectionId);
+	const statusWrite = sql`
+		UPDATE drafts SET status = 'scheduled', updated_at = ${input.now.getTime()}
+		WHERE id = ${input.draftId} AND user_id = ${input.userId}
+			AND approval_hash = ${input.revision} AND approved_at IS NOT NULL
+			AND updated_at = ${input.approvalVersion}
+			AND selected_connection_ids = ${input.draftSelectedConnectionIds}
+			AND (SELECT COUNT(*) FROM publish_targets
+				WHERE draft_id = ${input.draftId}
+					AND ${inArray(publishTargets.connectionId, connectionIds)}
+					AND status = 'scheduled' AND scheduled_for = ${input.runAt.getTime()}
+					AND approval_revision = ${input.revision} AND attempt_count = 0 AND job_id IS NULL
+					AND NOT EXISTS (
+						SELECT 1 FROM publish_attempts pa WHERE pa.publish_target_id = publish_targets.id
+					)
+			) = ${rows.length}
+		RETURNING id
+	`;
+	const [targetResult] = await batchSql(db, [targetWrite, statusWrite]);
+	const resultRows = rawReturnedRows(targetResult).map(mapPublishTargetRow);
+	if (resultRows.length !== input.conns.length) {
 		throw Object.assign(
 			new Error(
 				'A destination changed or has an existing delivery. Review destinations before scheduling'
@@ -485,16 +505,43 @@ export async function scheduleApprovedTargetsAtomically(
 			{ status: 409 }
 		);
 	}
-	return db
-		.select()
-		.from(publishTargets)
-		.where(
-			and(
-				eq(publishTargets.draftId, input.draftId),
-				inArray(
-					publishTargets.connectionId,
-					input.conns.map((connection) => connection.id)
-				)
-			)
+	return resultRows;
+}
+
+function rawReturnedRows(result: unknown): Record<string, unknown>[] {
+	if (!result || typeof result !== 'object') return [];
+	const value = result as {
+		results?: Record<string, unknown>[];
+		rows?: unknown[];
+		columns?: string[];
+	};
+	if (Array.isArray(value.results)) return value.results;
+	if (!Array.isArray(value.rows) || !Array.isArray(value.columns)) return [];
+	return value.rows.map((row) => {
+		if (row && typeof row === 'object' && !Array.isArray(row))
+			return row as Record<string, unknown>;
+		return Object.fromEntries(
+			value.columns!.map((column, index) => [column, (row as unknown[])[index]])
 		);
+	});
+}
+
+function mapPublishTargetRow(row: Record<string, unknown>): PublishTargetRow {
+	const date = (value: unknown) => (value == null ? null : new Date(Number(value)));
+	return {
+		id: String(row.id),
+		draftId: String(row.draft_id),
+		connectionId: String(row.connection_id),
+		variantId: (row.variant_id as string | null) ?? null,
+		status: String(row.status),
+		scheduledFor: date(row.scheduled_for),
+		remotePostId: (row.remote_post_id as string | null) ?? null,
+		remoteUrl: (row.remote_url as string | null) ?? null,
+		errorMessage: (row.error_message as string | null) ?? null,
+		approvalRevision: (row.approval_revision as string | null) ?? null,
+		attemptCount: Number(row.attempt_count),
+		jobId: (row.job_id as string | null) ?? null,
+		createdAt: date(row.created_at)!,
+		updatedAt: date(row.updated_at)!
+	};
 }

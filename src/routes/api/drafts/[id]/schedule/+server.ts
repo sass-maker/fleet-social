@@ -4,6 +4,7 @@ import { first } from '$lib/server/db/client';
 import {
 	approvalSnapshot,
 	approvalSnapshotProblem,
+	allowsLegacyManualResume,
 	approvedRevision,
 	identityBoundRevision
 } from '$lib/server/draft-approval';
@@ -124,7 +125,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 				runAt,
 				now,
 				currentRevision,
-				review!.draft.approvalHash === review!.legacyHash
+				allowsLegacyManualResume(review)
 			);
 			const blocked = ensured.filter((item) => item.alreadyPublished || item.inFlight);
 			if (blocked.length) {
@@ -142,7 +143,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 			targets = ensured.map((item) => item.target);
 		}
 
-		await refreshDraftStatus(locals.db, params.id);
+		if (!scheduleOnly) await refreshDraftStatus(locals.db, params.id);
 		return ok({ targets, scheduledFor: runAt.toISOString() });
 	} catch (err) {
 		return handleError(err);

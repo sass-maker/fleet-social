@@ -1,6 +1,6 @@
 import { isRedirect, redirect } from '@sveltejs/kit';
 import type { RequestHandler } from '@sveltejs/kit';
-import { and, eq, gt, inArray, notExists, or, type SQL } from 'drizzle-orm';
+import { and, eq, gt, inArray, notExists, or, sql, type SQL } from 'drizzle-orm';
 import type { PlatformId } from '$lib/domain/platforms';
 import { SESSION_COOKIE } from './auth';
 import { encryptJson } from './crypto';
@@ -235,6 +235,31 @@ export function createOAuthCallback(opts: OAuthCallbackOptions): RequestHandler 
 			if (existing) {
 				if (!(await updateConnectionIfSnapshot(locals.db, existing, data, identityRepairGuard)))
 					throw new Error('Account changed during reconnect; try connecting again');
+			} else if (
+				opts.accountIdKey &&
+				typeof exchanged.meta[opts.accountIdKey] === 'string' &&
+				exchanged.meta[opts.accountIdKey]
+			) {
+				const providerId = exchanged.meta[opts.accountIdKey] as string;
+				const instanceGuard = opts.matchInstanceUrl
+					? sql`AND c.instance_url IS ${data.instanceUrl ?? pending.instanceUrl}`
+					: sql``;
+				await locals.db.all(sql`
+					INSERT INTO connections (
+						id, user_id, platform, display_name, handle, avatar_url, instance_url,
+						credentials_encrypted, meta_json, status, created_at, updated_at
+					)
+					SELECT ${newId()}, ${pending.userId}, ${opts.platform}, ${data.displayName},
+						${data.handle}, ${data.avatarUrl}, ${data.instanceUrl ?? null},
+						${data.credentialsEncrypted}, ${data.metaJson}, ${data.status}, ${now.getTime()}, ${now.getTime()}
+					WHERE NOT EXISTS (
+						SELECT 1 FROM connections c
+						WHERE c.user_id = ${pending.userId} AND c.platform = ${opts.platform}
+							${instanceGuard}
+							AND json_extract(c.meta_json, ${`$.${opts.accountIdKey}`}) IS ${providerId}
+					)
+					RETURNING id
+				`);
 			} else {
 				await locals.db.insert(connections).values({
 					id: newId(),

@@ -11,7 +11,8 @@ import { runAtError } from '$lib/domain/request-limits';
 import {
 	approvalSnapshot,
 	approvalSnapshotProblem,
-	approvedRevision
+	manualResumeRevision,
+	recordedDeliveryAttempts
 } from '$lib/server/draft-approval';
 
 export const POST: RequestHandler = async ({ params, request, locals }) => {
@@ -31,7 +32,13 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 		if (target.status === 'uncertain' || target.status === 'publishing')
 			return fail('Check the social account and reconcile this outcome before rescheduling', 409);
 		const review = await approvalSnapshot(locals.db, target.draftId);
-		const revision = approvedRevision(review);
+		const resume = manualResumeRevision(
+			review,
+			target,
+			await recordedDeliveryAttempts(locals.db, target)
+		);
+		if (resume.error) return fail(resume.error, 409);
+		const revision = resume.revision;
 		const reviewProblem = approvalSnapshotProblem(
 			review,
 			[target.connectionId],

@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { newId, type AppDb } from '$lib/server/db/client';
-import { approvalSnapshot, approveDraft, approveDraftSnapshot } from '$lib/server/draft-approval';
+import {
+	allowsLegacyManualResume,
+	approvalSnapshot,
+	approvalSnapshots,
+	approveDraft,
+	approveDraftSnapshot
+} from '$lib/server/draft-approval';
 import {
 	connections,
 	draftVariants,
@@ -26,6 +32,8 @@ describe('draft selected accounts', () => {
 	let userId: string;
 	let connA: string;
 	let connB: string;
+	let maxParams: () => number;
+	let resetDbCounters: () => void;
 	const media = createTestMedia();
 
 	const localsFor = () => ({
@@ -70,7 +78,10 @@ describe('draft selected accounts', () => {
 	}
 
 	beforeAll(async () => {
-		({ db, close } = await createTestDb());
+		const testDb = await createTestDb();
+		({ db, close } = testDb);
+		maxParams = testDb.maxParams;
+		resetDbCounters = testDb.reset;
 		const now = new Date();
 		userId = newId();
 		await db.insert(users).values({
@@ -90,7 +101,7 @@ describe('draft selected accounts', () => {
 				platform: 'x',
 				handle: '@a',
 				credentialsEncrypted: '{}',
-				metaJson: '{}',
+				metaJson: JSON.stringify({ xUserId: 'account-a' }),
 				status: 'active',
 				createdAt: now,
 				updatedAt: now
@@ -101,7 +112,7 @@ describe('draft selected accounts', () => {
 				platform: 'mastodon',
 				handle: 'b@test',
 				credentialsEncrypted: '{}',
-				metaJson: '{}',
+				metaJson: JSON.stringify({ mastodonAccountId: 'mastodon-account-b' }),
 				status: 'active',
 				createdAt: now,
 				updatedAt: now
@@ -301,6 +312,89 @@ describe('draft selected accounts', () => {
 		expect(resumed[0].target.approvalRevision).toBe(legacyRevision);
 	});
 
+	it('manual resume may pin an unversioned attempt only to the unchanged legacy approval', async () => {
+		const { body } = await createDraft({
+			baseBody: 'unchanged pre-upgrade copy',
+			selectedConnectionIds: [connA]
+		});
+		const id = body.draft.id;
+		const before = await approvalSnapshot(db, id);
+		const legacyRevision = before!.legacyHash;
+		await db
+			.update(drafts)
+			.set({ approvalHash: legacyRevision, approvedAt: new Date() })
+			.where(eq(drafts.id, id));
+		const now = new Date();
+		const targetId = newId();
+		await db.insert(publishTargets).values({
+			id: targetId,
+			draftId: id,
+			connectionId: connA,
+			status: 'failed',
+			approvalRevision: null,
+			attemptCount: 1,
+			createdAt: now,
+			updatedAt: now
+		});
+		const review = await approvalSnapshot(db, id);
+		expect(allowsLegacyManualResume(review)).toBe(true);
+		const [connection] = await db.select().from(connections).where(eq(connections.id, connA));
+		const resumed = await ensureTargets(
+			db,
+			id,
+			[connection],
+			'schedule',
+			new Date(now.getTime() + 60_000),
+			now,
+			legacyRevision,
+			allowsLegacyManualResume(review)
+		);
+		expect(resumed[0].target).toMatchObject({
+			id: targetId,
+			status: 'scheduled',
+			approvalRevision: legacyRevision,
+			attemptCount: 1
+		});
+	});
+
+	it('chunks aggregate approval destination reads below D1 bind limits', async () => {
+		const now = new Date();
+		const connectionIds = Array.from({ length: 101 }, () => newId());
+		await db.insert(connections).values(
+			connectionIds.map((id) => ({
+				id,
+				userId,
+				platform: 'x',
+				credentialsEncrypted: '{}',
+				metaJson: JSON.stringify({ xUserId: id }),
+				status: 'active',
+				createdAt: now,
+				updatedAt: now
+			}))
+		);
+		const draftIds = [newId(), newId(), newId()];
+		const partitions = [
+			connectionIds.slice(0, 34),
+			connectionIds.slice(34, 68),
+			connectionIds.slice(68)
+		];
+		await db.insert(drafts).values(
+			draftIds.map((id, index) => ({
+				id,
+				userId,
+				projectId: 'codevetter',
+				selectedConnectionIds: JSON.stringify(partitions[index]),
+				baseBody: 'snapshot budget',
+				createdAt: now,
+				updatedAt: now
+			}))
+		);
+		resetDbCounters();
+		const snapshots = await approvalSnapshots(db, draftIds);
+		expect(snapshots.size).toBe(3);
+		expect(maxParams()).toBeLessThanOrEqual(100);
+	});
+
 	it('does not clear a pinned revision when a legacy reuse omits it', async () => {
 		const { body } = await createDraft({ baseBody: 'pinned copy', selectedConnectionIds: [connA] });
 		const id = body.draft.id;
@@ -448,6 +542,84 @@ describe('draft selected accounts', () => {
 		expect(
 			await db.select().from(publishTargets).where(eq(publishTargets.draftId, id))
 		).toHaveLength(0);
+	});
+
+	it('rejects legacy destinations without an authoritative provider ID in the strict lane', async () => {
+		const now = new Date();
+		const legacyMastodonId = newId();
+		await db.insert(connections).values({
+			id: legacyMastodonId,
+			userId,
+			platform: 'mastodon',
+			handle: 'b@test',
+			instanceUrl: 'https://mastodon.test',
+			credentialsEncrypted: '{}',
+			metaJson: '{}',
+			status: 'active',
+			createdAt: now,
+			updatedAt: now
+		});
+		await db
+			.update(connections)
+			.set({ instanceUrl: 'https://mastodon.test' })
+			.where(eq(connections.id, connB));
+		const { body } = await createDraft({
+			baseBody: 'mixed legacy account',
+			selectedConnectionIds: [connB, legacyMastodonId]
+		});
+		await approveDraft(db, body.draft.id, userId);
+		const snapshot = await approvalSnapshot(db, body.draft.id);
+		await expect(
+			scheduleApprovedTargetsAtomically(db, {
+				draftId: body.draft.id,
+				userId,
+				conns: snapshot!.destinationRows,
+				runAt: new Date(now.getTime() + 60_000),
+				now,
+				revision: snapshot!.hash,
+				draftSelectedConnectionIds: snapshot!.draft.selectedConnectionIds ?? '',
+				approvalVersion: snapshot!.approvalVersion,
+				expectedConnections: snapshot!.destinationRows
+			})
+		).rejects.toMatchObject({ status: 409 });
+		expect(
+			await db.select().from(publishTargets).where(eq(publishTargets.draftId, body.draft.id))
+		).toEqual([]);
+	});
+
+	it('rolls strict targets back when the atomic draft status write fails', async () => {
+		const { body } = await createDraft({
+			baseBody: 'atomic write',
+			selectedConnectionIds: [connA]
+		});
+		await approveDraft(db, body.draft.id, userId);
+		const snapshot = await approvalSnapshot(db, body.draft.id);
+		const now = new Date();
+		await db.run(
+			sql.raw(`CREATE TRIGGER fail_strict_schedule_status BEFORE UPDATE OF status ON drafts
+			WHEN NEW.id = '${body.draft.id}' AND NEW.status = 'scheduled'
+			BEGIN SELECT RAISE(ABORT, 'injected status write failure'); END`)
+		);
+		try {
+			await expect(
+				scheduleApprovedTargetsAtomically(db, {
+					draftId: body.draft.id,
+					userId,
+					conns: snapshot!.destinationRows,
+					runAt: new Date(now.getTime() + 60_000),
+					now,
+					revision: snapshot!.hash,
+					draftSelectedConnectionIds: snapshot!.draft.selectedConnectionIds ?? '',
+					approvalVersion: snapshot!.approvalVersion,
+					expectedConnections: snapshot!.destinationRows
+				})
+			).rejects.toThrow(/injected status write failure/);
+		} finally {
+			await db.run(sql.raw('DROP TRIGGER fail_strict_schedule_status'));
+		}
+		expect(
+			await db.select().from(publishTargets).where(eq(publishTargets.draftId, body.draft.id))
+		).toEqual([]);
 	});
 
 	it('rejects a strict schedule when a destination changes after the approval snapshot', async () => {

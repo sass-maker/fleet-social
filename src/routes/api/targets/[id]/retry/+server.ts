@@ -10,7 +10,8 @@ import { requireScope, requireUser } from '$lib/server/require';
 import {
 	approvalSnapshot,
 	approvalSnapshotProblem,
-	approvedRevision
+	manualResumeRevision,
+	recordedDeliveryAttempts
 } from '$lib/server/draft-approval';
 
 export const POST: RequestHandler = async ({ params, locals, platform }) => {
@@ -30,7 +31,13 @@ export const POST: RequestHandler = async ({ params, locals, platform }) => {
 		if (target.status === 'uncertain' || target.status === 'publishing')
 			return fail('Check the social account and reconcile this outcome before retrying', 409);
 		const review = await approvalSnapshot(locals.db, target.draftId);
-		const revision = approvedRevision(review);
+		const resume = manualResumeRevision(
+			review,
+			target,
+			await recordedDeliveryAttempts(locals.db, target)
+		);
+		if (resume.error) return fail(resume.error, 409);
+		const revision = resume.revision;
 		const reviewProblem = approvalSnapshotProblem(
 			review,
 			[target.connectionId],

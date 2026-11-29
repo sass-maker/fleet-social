@@ -121,6 +121,78 @@ describe('x oauth callback', () => {
 		expect(creds.xUsername).toBe('xuser');
 	});
 
+	it('keeps one canonical connection when first-connect callbacks overlap', async () => {
+		const now = new Date();
+		const raceUserId = newId();
+		await db.insert(users).values({
+			id: raceUserId,
+			email: `${raceUserId}@localhost`,
+			passwordHash: 'x',
+			timezone: 'UTC',
+			createdAt: now,
+			updatedAt: now
+		});
+		const pendingIds = await Promise.all([seedPending(raceUserId), seedPending(raceUserId)]);
+		const states = await Promise.all(
+			pendingIds.map((pendingId) =>
+				bindOAuthState({
+					secret: TEST_ENV.AUTH_SECRET!,
+					pendingId,
+					sessionId: 'sess-race'
+				})
+			)
+		);
+		let exchanges = 0;
+		let releaseExchanges: () => void = () => {};
+		const bothExchanging = new Promise<void>((resolve) => {
+			releaseExchanges = resolve;
+		});
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: unknown, init?: RequestInit) => {
+				const url = String(input);
+				if (url.includes('/2/oauth2/token')) {
+					exchanges++;
+					if (exchanges === 2) releaseExchanges();
+					await bothExchanging;
+					const body = String((init?.body as URLSearchParams)?.toString?.() ?? init?.body ?? '');
+					expect(body).toContain('code_verifier=VERIFIER-123');
+					return Response.json({
+						access_token: 'x-at',
+						refresh_token: 'x-rt',
+						expires_in: 7200,
+						scope: 'tweet.read tweet.write users.read offline.access media.write'
+					});
+				}
+				if (url.includes('/2/users/me')) {
+					return Response.json({ data: { id: '99', username: 'xuser', name: 'X User' } });
+				}
+				return new Response('unmocked', { status: 404 });
+			})
+		);
+		const responses = await Promise.all(
+			states.map((state) =>
+				redirected(() =>
+					xCallback({
+						url: new URL(
+							`http://localhost/api/connections/x/callback?code=CODE&state=${encodeURIComponent(state)}`
+						),
+						locals: { db, env: TEST_ENV },
+						cookies: { get: () => 'sess-race' }
+					} as never)
+				)
+			)
+		);
+		expect(
+			responses.every(
+				(response) => response.status === 302 && response.location.includes('connected=x')
+			)
+		).toBe(true);
+		const rows = await db.select().from(connections).where(eq(connections.userId, raceUserId));
+		expect(rows).toHaveLength(1);
+		expect(JSON.parse(rows[0].metaJson)).toMatchObject({ xUserId: '99' });
+	});
+
 	it('keeps a different known account with the same handle on its own row', async () => {
 		const now = new Date();
 		const isolatedUserId = newId();

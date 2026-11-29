@@ -7,7 +7,7 @@ import {
 	runAtError
 } from '$lib/domain/request-limits';
 import { batchQueries, chunkIds, first } from '$lib/server/db/client';
-import { connections, drafts, publishTargets } from '$lib/server/db/schema';
+import { connections, drafts, publishAttempts, publishTargets } from '$lib/server/db/schema';
 import { fail, handleError, ok } from '$lib/server/http';
 import { PUBLISH_RESERVE_CALLS, publishTarget, refreshDraftStatuses } from '$lib/server/publish';
 import { refuseInFlightOrPublished } from '$lib/server/publish-plan';
@@ -15,7 +15,7 @@ import { requireScope, requireUser } from '$lib/server/require';
 import {
 	approvalSnapshots,
 	approvalSnapshotProblem,
-	approvedRevision
+	manualResumeRevision
 } from '$lib/server/draft-approval';
 
 type BulkOp = 'cancel' | 'retry' | 'reschedule';
@@ -88,6 +88,16 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 
 		const staleBefore = new Date(now.getTime() - STALE_CLAIM_MS);
 		const reviews = op === 'cancel' ? new Map() : await approvalSnapshots(locals.db, draftIds);
+		const attemptedTargetIds = new Set(
+			found.filter((target) => target.attemptCount > 0).map((t) => t.id)
+		);
+		if (op !== 'cancel') {
+			const rows = await locals.db
+				.select({ targetId: publishAttempts.publishTargetId })
+				.from(publishAttempts)
+				.where(inArray(publishAttempts.publishTargetId, ids));
+			for (const row of rows) attemptedTargetIds.add(row.targetId);
+		}
 		const queuedWrites: {
 			id: string;
 			draftId: string;
@@ -114,10 +124,19 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 				});
 				continue;
 			}
+			if (op === 'retry' && (target.status === 'published' || target.remotePostId)) {
+				results.push({ id, ok: true, status: 'published' });
+				continue;
+			}
 			let approvalRevision: string | null = null;
 			if (op !== 'cancel') {
 				const review = reviews.get(target.draftId) ?? null;
-				approvalRevision = approvedRevision(review);
+				const resume = manualResumeRevision(review, target, attemptedTargetIds.has(target.id));
+				if (resume.error) {
+					results.push({ id, ok: false, error: resume.error });
+					continue;
+				}
+				approvalRevision = resume.revision;
 				const reviewProblem = approvalSnapshotProblem(
 					review,
 					[target.connectionId],

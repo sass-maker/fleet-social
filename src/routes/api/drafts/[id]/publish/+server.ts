@@ -4,6 +4,7 @@ import { first } from '$lib/server/db/client';
 import {
 	approvalSnapshot,
 	approvalSnapshotProblem,
+	allowsLegacyManualResume,
 	approvedRevision
 } from '$lib/server/draft-approval';
 import { connections, drafts, publishTargets } from '$lib/server/db/schema';
@@ -87,7 +88,16 @@ export const POST: RequestHandler = async ({ params, request, locals, platform }
 			return fail('Already publishing', 409, { inFlight });
 		}
 
-		const ensured = await ensureTargets(locals.db, params.id, conns, 'now', null, now, revision);
+		const ensured = await ensureTargets(
+			locals.db,
+			params.id,
+			conns,
+			'now',
+			null,
+			now,
+			revision,
+			allowsLegacyManualResume(review)
+		);
 		const results = [];
 		/** Set when the batch was cut short by an infrastructure failure. */
 		let stopped: string | null = null;

@@ -82,6 +82,8 @@ In Fleet Social Settings, select **Approved scheduling only** when generating an
 
 The key can read the approval view and schedule the exact approved draft revision. Read the receipt with `get_draft_approval`, then call `schedule_approved_draft` with its revision, destination IDs and the intended delivery time. One schedule supports up to 10 destinations. Approve any edits in Fleet Social before scheduling again. If a queued revision no longer matches the current approval at delivery time, Fleet Social marks that delivery failed.
 
+Approved scheduling requires a verified canonical provider account ID for every destination. Reconnect legacy accounts from the **Accounts** page before scheduling them through MCP.
+
 ## Generated media
 
 Any generator hands its finished video or image to Fleet Social the same way: a local clipping agent such as Mashup, a cloud render job, or a generation API called on a schedule. Create or find the draft as above, then attach the file to it with `POST /api/drafts/:id/media` as multipart form data with a `file` field and a `receipt` field holding this JSON:

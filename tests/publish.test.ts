@@ -193,6 +193,65 @@ describe('publishTarget integration', () => {
 		});
 	});
 
+	it('requires reconciliation before retrying an unpinned checkpoint after a new approval', async () => {
+		const now = new Date();
+		const ownDraft = await extraDraft('checkpoint before edit');
+		await db
+			.update(drafts)
+			.set({ projectId: 'codevetter', selectedConnectionIds: JSON.stringify([connMasto]) })
+			.where(eq(drafts.id, ownDraft));
+		await approveTestTargets(db, ownDraft, [connMasto]);
+		const targetId = newId();
+		await db.insert(publishTargets).values({
+			id: targetId,
+			draftId: ownDraft,
+			connectionId: connMasto,
+			status: 'failed',
+			approvalRevision: null,
+			attemptCount: 1,
+			createdAt: now,
+			updatedAt: now
+		});
+		await db.insert(publishAttempts).values({
+			id: newId(),
+			publishTargetId: targetId,
+			startedAt: now,
+			finishedAt: now,
+			responseSummary: JSON.stringify({ segmentIds: ['old-thread-segment'], checkpoint: true })
+		});
+		await db.update(drafts).set({ baseBody: 'replacement content' }).where(eq(drafts.id, ownDraft));
+		await approveTestTargets(db, ownDraft, [connMasto]);
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: null })
+			.where(eq(publishTargets.id, targetId));
+		const response = await retryPOST({
+			params: { id: targetId },
+			locals: {
+				db,
+				env: TEST_ENV,
+				media: store,
+				authMethod: 'session',
+				user: {
+					id: userId,
+					email: 'test-publish@localhost',
+					timezone: 'UTC',
+					totpEnabled: true,
+					mfaVerified: true
+				}
+			}
+		} as never);
+		expect(response.status).toBe(409);
+		expect(await response.json()).toMatchObject({
+			error: expect.stringMatching(/unpinned attempts.*reconcile/i)
+		});
+		const [unchanged] = await db
+			.select()
+			.from(publishTargets)
+			.where(eq(publishTargets.id, targetId));
+		expect(unchanged).toMatchObject({ status: 'failed', attemptCount: 1, approvalRevision: null });
+	});
+
 	async function extraDraft(body = 'Hello from tests') {
 		const id = newId();
 		const now = new Date();

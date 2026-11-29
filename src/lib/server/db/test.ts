@@ -87,7 +87,9 @@ export async function createTestDb(): Promise<TestDb> {
 	let lastBatchSql: string[] = [];
 	const noteParams = (statements: unknown[]) => {
 		for (const statement of statements) {
-			const args = (statement as { args?: unknown[] } | null)?.args;
+			const args = Array.isArray(statement)
+				? statement[1]
+				: (statement as { args?: unknown[] } | null)?.args;
 			if (Array.isArray(args) && args.length > maxParams) maxParams = args.length;
 		}
 	};
@@ -101,7 +103,9 @@ export async function createTestDb(): Promise<TestDb> {
 	(client as unknown as Record<string, unknown>).batch = (async (stmts: unknown[]) => {
 		queries += (stmts as unknown[]).length;
 		noteParams(stmts as unknown[]);
-		lastBatchSql = (stmts as Array<{ sql?: string }>).map((s) => s?.sql ?? '');
+		lastBatchSql = (stmts as Array<{ sql?: string } | [string, unknown[]]>).map((s) =>
+			Array.isArray(s) ? s[0] : (s?.sql ?? '')
+		);
 		return batchOrig(stmts as never);
 	}) as typeof batchOrig;
 	const db = drizzle(client, { schema }) as unknown as AppDb;

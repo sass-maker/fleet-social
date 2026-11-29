@@ -7,6 +7,7 @@ import { connections, drafts, publishTargets, users } from '$lib/server/db/schem
 import { createTestDb, createTestMedia, TEST_ENV } from '$lib/server/db/test';
 import { POST as publishPOST } from '../src/routes/api/drafts/[id]/publish/+server';
 import { approveTestTargets } from './fleet-approval';
+import { approvalSnapshot } from '$lib/server/draft-approval';
 
 describe('POST /api/drafts/[id]/publish guard', () => {
 	let db: AppDb;
@@ -261,5 +262,49 @@ describe('POST /api/drafts/[id]/publish guard', () => {
 		} as never)) as Response;
 		expect(res.status).toBe(409);
 		expect(await res.json()).toMatchObject({ error: 'Already publishing' });
+	});
+
+	it('keeps unchanged legacy checkpoint acknowledgements working in Publish Now', async () => {
+		const now = new Date();
+		const legacyDraft = newId();
+		await db.insert(drafts).values({
+			id: legacyDraft,
+			userId,
+			projectId: 'codevetter',
+			selectedConnectionIds: JSON.stringify([connDone]),
+			baseBody: 'unchanged pre-upgrade content',
+			status: 'published',
+			createdAt: now,
+			updatedAt: now
+		});
+		const snapshot = await approvalSnapshot(db, legacyDraft);
+		await db
+			.update(drafts)
+			.set({ approvalHash: snapshot!.legacyHash, approvedAt: now })
+			.where(eq(drafts.id, legacyDraft));
+		await db.insert(publishTargets).values({
+			id: newId(),
+			draftId: legacyDraft,
+			connectionId: connDone,
+			status: 'published',
+			remotePostId: 'old-approved-post',
+			attemptCount: 1,
+			approvalRevision: null,
+			createdAt: now,
+			updatedAt: now
+		});
+		const response = (await publishPOST({
+			params: { id: legacyDraft },
+			request: new Request('http://localhost/api/drafts/x/publish', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ connectionIds: [connDone] })
+			}),
+			locals: localsFor()
+		} as never)) as Response;
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			results: [expect.objectContaining({ status: 'published', skipped: true })]
+		});
 	});
 });
