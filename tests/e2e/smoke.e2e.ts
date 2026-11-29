@@ -1206,7 +1206,10 @@ test('deleting an already-deleted draft keeps the card hidden', async () => {
 	await expect(page.getByText(label)).toBeVisible();
 	// Deleted behind the page's back (another tab) while the stale card is
 	// still on screen: a 404 means gone for good, not "restore and complain".
-	expect((await page.request.delete(`/api/drafts/${id}`)).ok()).toBe(true);
+	const deletion = await page.request.delete(`/api/drafts/${id}`, {
+		headers: { Origin: new URL(page.url()).origin }
+	});
+	expect(deletion.ok(), `Delete returned HTTP ${deletion.status()}`).toBe(true);
 	await page.getByRole('button', { name: 'Remove' }).first().click();
 	await page.getByRole('button', { name: 'Remove', exact: true }).last().click();
 	await expect(page.getByText(label)).toBeHidden();
