@@ -973,7 +973,9 @@ test('duplicate API, insights page, and failed-tab deep link', async () => {
 	expect(created.status()).toBe(201);
 	const source = (await created.json()).draft;
 
-	const dup = await page.request.post(`/api/drafts/${source.id}/duplicate`);
+	const dup = await page.request.post(`/api/drafts/${source.id}/duplicate`, {
+		headers: { Origin: new URL(page.url()).origin }
+	});
 	expect(dup.status()).toBe(201);
 	const clone = (await dup.json()).draft;
 	expect(clone.id).not.toBe(source.id);
