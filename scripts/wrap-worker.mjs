@@ -51,9 +51,21 @@ async function cogsendInternal(worker, env, ctx, path, body) {
 
 export default {
 	fetch(request, env, ctx) {
+		const pathname = new URL(request.url).pathname;
+		// Existing external tick clients send an explicit bearer with no body.
+		// Classify this call as JSON before SvelteKit's form-origin check. The
+		// application still verifies the bearer and rejects browser sessions.
+		if (request.method === 'POST' &&
+			(pathname === '/api/internal/tick' || pathname === '/api/internal/tick/') &&
+			request.body === null && !request.headers.has('Content-Type') &&
+			request.headers.get('Authorization')?.startsWith('Bearer ')) {
+			const headers = new Headers(request.headers);
+			headers.set('Content-Type', 'application/json');
+			request = new Request(request, { headers });
+		}
 		// The adapter cache keys only by URL and ignores Vary: Accept.
 		// Bypass its lookup for negotiated HTML URLs; explicit .md URLs remain cacheable.
-		if (${JSON.stringify(publicDocumentPaths)}.includes(new URL(request.url).pathname)) {
+		if (${JSON.stringify(publicDocumentPaths)}.includes(pathname)) {
 			const headers = new Headers(request.headers);
 			headers.set('Cache-Control', 'no-cache');
 			request = new Request(request, { headers });

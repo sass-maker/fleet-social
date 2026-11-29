@@ -361,6 +361,16 @@ test('scheduled publishing card explains the tick and mints a token', async () =
 	expect(status.configured).toBe(true);
 	expect(JSON.stringify(status)).not.toContain(token);
 
+	// Existing pingers send only a bearer, with no body or Origin header.
+	const tick = await page.request.post('/api/internal/tick', {
+		headers: { Authorization: `Bearer ${token}` }
+	});
+	expect(tick.ok(), `External tick returned HTTP ${tick.status()}`).toBe(true);
+	const invalidTick = await page.request.post('/api/internal/tick', {
+		headers: { Authorization: 'Bearer invalid' }
+	});
+	expect(invalidTick.status()).toBe(401);
+
 	await page.getByRole('button', { name: 'I have saved it' }).click();
 	await expect(revealed).toBeHidden();
 	await page.getByTestId('scheduler-section').getByRole('button', { name: 'Revoke' }).click();
