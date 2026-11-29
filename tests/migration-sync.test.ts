@@ -126,6 +126,36 @@ describe('satisfiedMigrations', () => {
 	});
 });
 
+it('does not infer an identity-bound approval for a pre-existing target', async () => {
+	const client = createClient({ url: ':memory:' });
+	await client.executeMultiple(INIT_SQL);
+	const now = Date.now();
+	await client.execute({
+		sql: `INSERT INTO users (id, email, password_hash, created_at, updated_at) VALUES ('u', 'u@test', 'x', ?, ?)`,
+		args: [now, now]
+	});
+	await client.execute({
+		sql: `INSERT INTO connections (id, user_id, platform, credentials_encrypted, created_at, updated_at) VALUES ('c', 'u', 'threads', 'encrypted', ?, ?)`,
+		args: [now, now]
+	});
+	await client.execute({
+		sql: `INSERT INTO drafts (id, user_id, base_body, approval_hash, approved_at, created_at, updated_at) VALUES ('d', 'u', 'copy', 'legacy-hash', ?, ?, ?)`,
+		args: [now, now, now]
+	});
+	await client.execute({
+		sql: `INSERT INTO publish_targets (id, draft_id, connection_id, status, attempt_count, created_at, updated_at) VALUES ('t', 'd', 'c', 'scheduled', 1, ?, ?)`,
+		args: [now, now]
+	});
+	await client.executeMultiple(
+		readFileSync('drizzle/0022_invalidate_edited_draft_approvals.sql', 'utf8')
+	);
+	const target = await client.execute(
+		"SELECT approval_revision FROM publish_targets WHERE id = 't'"
+	);
+	client.close();
+	expect(target.rows[0]?.approval_revision).toBeNull();
+});
+
 describe('syncMigrations', () => {
 	it('records the satisfied set in one statement and skips what is recorded', async () => {
 		const state = await introspectionOnBootstrap();

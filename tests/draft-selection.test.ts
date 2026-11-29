@@ -406,6 +406,50 @@ describe('draft selected accounts', () => {
 		expect(rows[0].connectionId).toBe(connB);
 	});
 
+	it('rejects duplicate canonical provider accounts in a strict approved selection', async () => {
+		const now = new Date();
+		const duplicateId = newId();
+		await db.insert(connections).values({
+			id: duplicateId,
+			userId,
+			platform: 'x',
+			handle: '@different-handle',
+			credentialsEncrypted: '{}',
+			metaJson: JSON.stringify({ xUserId: 'same-canonical-account' }),
+			status: 'active',
+			createdAt: now,
+			updatedAt: now
+		});
+		await db
+			.update(connections)
+			.set({ metaJson: JSON.stringify({ xUserId: 'same-canonical-account' }) })
+			.where(eq(connections.id, connA));
+		const { body } = await createDraft({
+			baseBody: 'duplicate account',
+			selectedConnectionIds: [connA, duplicateId]
+		});
+		const id = body.draft.id;
+		await approveDraft(db, id, userId);
+		const snapshot = await approvalSnapshot(db, id);
+		const connectionsForApproval = snapshot!.destinationRows;
+		await expect(
+			scheduleApprovedTargetsAtomically(db, {
+				draftId: id,
+				userId,
+				conns: connectionsForApproval,
+				runAt: new Date(now.getTime() + 60_000),
+				now,
+				revision: snapshot!.hash,
+				draftSelectedConnectionIds: snapshot!.draft.selectedConnectionIds ?? '',
+				approvalVersion: snapshot!.approvalVersion,
+				expectedConnections: connectionsForApproval
+			})
+		).rejects.toMatchObject({ status: 409 });
+		expect(
+			await db.select().from(publishTargets).where(eq(publishTargets.draftId, id))
+		).toHaveLength(0);
+	});
+
 	it('rejects a strict schedule when a destination changes after the approval snapshot', async () => {
 		const { body } = await createDraft({
 			baseBody: 'identity-bound',

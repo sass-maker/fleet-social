@@ -93,6 +93,7 @@ describe('wrap-worker scheduler derivation', () => {
 		expect(fetchPath).toContain('(cancel|retry|reschedule)');
 		expect(fetchPath).toContain('duplicate');
 		expect(fetchPath).toContain('media');
+		expect(fetchPath).toContain('variants');
 		expect(fetchPath).toContain('scheduler');
 	});
 });

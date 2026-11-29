@@ -1,10 +1,11 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, type SQL } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 import { encryptJson } from '$lib/server/crypto';
 import { newId, parseJson } from '$lib/server/db/client';
 import {
 	findExistingConnection,
 	hasPotentialDeliveryForConnection,
+	noPotentialDeliveryCondition,
 	updateConnectionIfSnapshot
 } from '$lib/server/oauth-callback';
 import { connections } from '$lib/server/db/schema';
@@ -45,12 +46,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 			session.did,
 			'did'
 		);
-		if (
-			existing &&
-			!parseJson<Record<string, unknown>>(existing.metaJson, {}).did &&
-			(await hasPotentialDeliveryForConnection(locals.db, existing.id))
-		) {
-			existing = undefined;
+		let identityRepairGuard: SQL | undefined;
+		if (existing && !parseJson<Record<string, unknown>>(existing.metaJson, {}).did) {
+			if (await hasPotentialDeliveryForConnection(locals.db, existing.id)) {
+				existing = undefined;
+			} else {
+				identityRepairGuard = noPotentialDeliveryCondition(locals.db, existing.id);
+			}
 		}
 		const now = new Date();
 		const data = {
@@ -63,7 +65,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 			updatedAt: now
 		};
 		const connection = existing
-			? await updateConnectionIfSnapshot(locals.db, existing, data)
+			? await updateConnectionIfSnapshot(locals.db, existing, data, identityRepairGuard)
 			: (
 					await locals.db
 						.insert(connections)

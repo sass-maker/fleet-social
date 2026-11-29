@@ -4,7 +4,6 @@ AFTER INSERT ON draft_variants BEGIN
 		updated_at = MAX(updated_at + 1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
 	WHERE id = NEW.draft_id;
 END;
-
 CREATE TRIGGER IF NOT EXISTS draft_variants_approval_update
 AFTER UPDATE ON draft_variants
 WHEN OLD.draft_id IS NOT NEW.draft_id OR OLD.platform IS NOT NEW.platform OR
@@ -46,15 +45,3 @@ AFTER DELETE ON draft_media BEGIN
 		updated_at = MAX(updated_at + 1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
 	WHERE id = OLD.draft_id;
 END;
-
-UPDATE publish_targets
-SET approval_revision = (
-	SELECT approval_hash FROM drafts
-	WHERE drafts.id = publish_targets.draft_id AND drafts.approved_at IS NOT NULL
-)
-WHERE approval_revision IS NULL AND EXISTS (
-	SELECT 1 FROM drafts
-	WHERE drafts.id = publish_targets.draft_id
-		AND drafts.approved_at IS NOT NULL AND drafts.approval_hash IS NOT NULL
-);
-

@@ -386,6 +386,9 @@ test('scheduled publishing card explains the tick and mints a token', async () =
 		await external.delete('/api/drafts/not-a-draft/media', {
 			headers: { Authorization: 'Bearer invalid' }
 		}),
+		await external.delete('/api/drafts/not-a-draft/variants?platform=threads', {
+			headers: { Authorization: 'Bearer invalid' }
+		}),
 		await external.post('/api/scheduler/test', {
 			headers: { Authorization: 'Bearer invalid' }
 		})

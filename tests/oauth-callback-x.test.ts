@@ -2,13 +2,16 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { decryptJson, encryptJson, encryptSecret } from '$lib/server/crypto';
 import { newId, type AppDb } from '$lib/server/db/client';
-import { connections, oauthPending, users } from '$lib/server/db/schema';
+import { connections, drafts, oauthPending, publishTargets, users } from '$lib/server/db/schema';
 import { createTestDb, TEST_ENV } from '$lib/server/db/test';
 import { bindOAuthState } from '$lib/server/oauth-state';
 import { packXPendingSecret } from '$lib/server/providers/x';
 import type { ConnectionCredentials } from '$lib/server/providers/types';
 import { GET as xCallback } from '../src/routes/api/connections/x/callback/+server';
-import { updateConnectionIfSnapshot } from '$lib/server/oauth-callback';
+import {
+	noPotentialDeliveryCondition,
+	updateConnectionIfSnapshot
+} from '$lib/server/oauth-callback';
 
 async function redirected(call: () => unknown): Promise<{ status: number; location: string }> {
 	try {
@@ -228,6 +231,57 @@ describe('x oauth callback', () => {
 		expect(delayed).toBeNull();
 		const [after] = await db.select().from(connections).where(eq(connections.id, id));
 		expect(after.credentialsEncrypted).toBe(winner);
+	});
+
+	it('fences legacy identity repair against a delivery inserted after preflight', async () => {
+		const now = new Date();
+		const id = newId();
+		const originalCiphertext = await encryptJson(
+			{ accessToken: 'legacy', xUserId: undefined },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		await db.insert(connections).values({
+			id,
+			userId,
+			platform: 'x',
+			handle: '@owner',
+			credentialsEncrypted: originalCiphertext,
+			metaJson: '{}',
+			status: 'active',
+			createdAt: now,
+			updatedAt: now
+		});
+		const [observed] = await db.select().from(connections).where(eq(connections.id, id));
+		const noDelivery = noPotentialDeliveryCondition(db, id);
+		const draftId = newId();
+		await db.insert(drafts).values({
+			id: draftId,
+			userId,
+			baseBody: 'approved copy',
+			createdAt: now,
+			updatedAt: now
+		});
+		await db.insert(publishTargets).values({
+			id: newId(),
+			draftId,
+			connectionId: id,
+			status: 'scheduled',
+			attemptCount: 0,
+			createdAt: now,
+			updatedAt: now
+		});
+
+		const delayed = await updateConnectionIfSnapshot(
+			db,
+			observed,
+			{ metaJson: JSON.stringify({ xUserId: '42' }), updatedAt: new Date() },
+			noDelivery
+		);
+
+		expect(delayed).toBeNull();
+		const [after] = await db.select().from(connections).where(eq(connections.id, id));
+		expect(after.metaJson).toBe('{}');
+		await db.delete(connections).where(eq(connections.id, id));
 	});
 
 	it('refuses a pending row that belongs to another provider', async () => {

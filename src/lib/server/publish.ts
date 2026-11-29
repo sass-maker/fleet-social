@@ -954,8 +954,12 @@ export async function publishTarget(
 		return { status: 'published', remotePostId: result.remotePostId };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
+		const rejectedSnapshot =
+			err instanceof Error && 'sourceConnection' in err
+				? (err as Error & { sourceConnection: typeof connections.$inferSelect }).sourceConnection
+				: authSnapshot;
 		if (isAuthFailure(err, message)) {
-			await setConnectionStatusIfCurrent(db, authSnapshot, 'expired', new Date());
+			await setConnectionStatusIfCurrent(db, rejectedSnapshot, 'expired', new Date());
 		}
 		const partial = err instanceof PublishPartialError ? err : null;
 		const errorDetail = err instanceof ProviderError ? (err.detail ?? null) : null;
@@ -1045,8 +1049,7 @@ export async function persistCredentialsIfCurrent(
 				eq(connections.id, connection.id),
 				eq(connections.userId, connection.userId),
 				eq(connections.credentialsEncrypted, expectedCiphertext),
-				eq(connections.metaJson, connection.metaJson),
-				eq(connections.status, connection.status)
+				eq(connections.metaJson, connection.metaJson)
 			)
 		)
 		.returning();
@@ -1148,15 +1151,22 @@ export async function refreshWithStoredRetry(
 			latest.credentialsEncrypted === connection.credentialsEncrypted
 		)
 			throw err;
-		return {
-			credentials: await refresh(
-				await decryptJson<ConnectionCredentials>(
-					latest.credentialsEncrypted,
-					env.APP_ENCRYPTION_KEY
-				)
-			),
-			sourceConnection: latest
-		};
+		try {
+			return {
+				credentials: await refresh(
+					await decryptJson<ConnectionCredentials>(
+						latest.credentialsEncrypted,
+						env.APP_ENCRYPTION_KEY
+					)
+				),
+				sourceConnection: latest
+			};
+		} catch (retryError) {
+			if (retryError instanceof Error) {
+				Object.defineProperty(retryError, 'sourceConnection', { value: latest });
+			}
+			throw retryError;
+		}
 	}
 }
 

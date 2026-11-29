@@ -579,22 +579,6 @@ export async function ensureSchema(d1: D1Database) {
 
 async function ensureApprovalInvalidationTriggers(d1: D1Database) {
 	for (const ddl of APPROVAL_INVALIDATION_TRIGGERS) await d1.prepare(ddl).run();
-	await d1
-		.prepare(
-			`
-			UPDATE publish_targets
-			SET approval_revision = (
-				SELECT approval_hash FROM drafts
-				WHERE drafts.id = publish_targets.draft_id AND drafts.approved_at IS NOT NULL
-			)
-			WHERE approval_revision IS NULL AND EXISTS (
-				SELECT 1 FROM drafts
-				WHERE drafts.id = publish_targets.draft_id
-					AND drafts.approved_at IS NOT NULL AND drafts.approval_hash IS NOT NULL
-			)
-		`
-		)
-		.run();
 }
 
 async function ensureDraftConnUnique(d1: D1Database) {

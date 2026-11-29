@@ -66,7 +66,8 @@ export default {
 			(request.method === 'POST' && /^\\/api\\/scheduler\\/test$/.test(pathname)) ||
 			(request.method === 'POST' && /^\\/api\\/targets\\/[^/]+\\/(cancel|retry|reschedule)$/.test(pathname)) ||
 			(request.method === 'POST' && /^\\/api\\/drafts\\/[^/]+\\/duplicate$/.test(pathname)) ||
-			(request.method === 'DELETE' && /^\\/api\\/drafts\\/[^/]+(?:\\/media)?$/.test(pathname));
+			(request.method === 'DELETE' && /^\\/api\\/drafts\\/[^/]+(?:\\/media)?$/.test(pathname)) ||
+			(request.method === 'DELETE' && /^\\/api\\/drafts\\/[^/]+\\/variants$/.test(pathname));
 		if (bodyless && knownMachineMutation && machineAuth && !request.headers.has('Cookie')) {
 			const headers = new Headers(request.headers);
 			headers.set('Content-Type', 'application/json');

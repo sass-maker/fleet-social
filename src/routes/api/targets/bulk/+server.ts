@@ -6,14 +6,14 @@ import {
 	normalizeConnectionIds,
 	runAtError
 } from '$lib/domain/request-limits';
-import { chunkIds, first } from '$lib/server/db/client';
+import { batchQueries, chunkIds, first } from '$lib/server/db/client';
 import { connections, drafts, publishTargets } from '$lib/server/db/schema';
 import { fail, handleError, ok } from '$lib/server/http';
-import { PUBLISH_RESERVE_CALLS, publishTarget, refreshDraftStatus } from '$lib/server/publish';
+import { PUBLISH_RESERVE_CALLS, publishTarget, refreshDraftStatuses } from '$lib/server/publish';
 import { refuseInFlightOrPublished } from '$lib/server/publish-plan';
 import { requireScope, requireUser } from '$lib/server/require';
 import {
-	approvalSnapshot,
+	approvalSnapshots,
 	approvalSnapshotProblem,
 	approvedRevision
 } from '$lib/server/draft-approval';
@@ -87,6 +87,13 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 		}
 
 		const staleBefore = new Date(now.getTime() - STALE_CLAIM_MS);
+		const reviews = op === 'cancel' ? new Map() : await approvalSnapshots(locals.db, draftIds);
+		const queuedWrites: {
+			id: string;
+			draftId: string;
+			status: 'cancelled' | 'scheduled';
+			query: unknown;
+		}[] = [];
 		// Retries publish inline, one after another, inside this request's call
 		// budget (see $lib/server/budget). Once one is left for the scheduler,
 		// the rest are only reset to "publish now" and the next tick sends them.
@@ -109,7 +116,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 			}
 			let approvalRevision: string | null = null;
 			if (op !== 'cancel') {
-				const review = await approvalSnapshot(locals.db, target.draftId);
+				const review = reviews.get(target.draftId) ?? null;
 				approvalRevision = approvedRevision(review);
 				const reviewProblem = approvalSnapshotProblem(
 					review,
@@ -136,7 +143,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 					results.push({ id, ok: false, error: blocked });
 					continue;
 				}
-				const [updated] = await locals.db
+				const query = locals.db
 					.update(publishTargets)
 					.set({ status: 'cancelled', jobId: null, scheduledFor: null, updatedAt: now })
 					.where(
@@ -152,18 +159,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 						)
 					)
 					.returning({ id: publishTargets.id });
-				if (!updated) {
-					const latest = await first(
-						locals.db.select().from(publishTargets).where(eq(publishTargets.id, id))
-					);
-					if (latest?.status === 'cancelled') results.push({ id, ok: true, status: 'cancelled' });
-					else if (latest?.remotePostId || latest?.status === 'published')
-						results.push({ id, ok: false, error: 'Already published' });
-					else results.push({ id, ok: false, error: 'Already publishing' });
-					continue;
-				}
-				touchedDrafts.add(target.draftId);
-				results.push({ id, ok: true, status: 'cancelled' });
+				queuedWrites.push({ id, draftId: target.draftId, status: 'cancelled', query });
 			} else if (op === 'reschedule') {
 				const blocked = refuseInFlightOrPublished(target, now);
 				if (blocked) {
@@ -183,7 +179,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 					results.push({ id, ok: false, error: 'Account needs reconnect' });
 					continue;
 				}
-				const [updated] = await locals.db
+				const query = locals.db
 					.update(publishTargets)
 					.set({
 						status: 'scheduled',
@@ -223,16 +219,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 						)
 					)
 					.returning({ id: publishTargets.id });
-				if (!updated) {
-					const latest = await first(
-						locals.db.select().from(publishTargets).where(eq(publishTargets.id, id))
-					);
-					if (latest?.remotePostId) results.push({ id, ok: false, error: 'Already published' });
-					else results.push({ id, ok: false, error: 'Already publishing' });
-					continue;
-				}
-				touchedDrafts.add(target.draftId);
-				results.push({ id, ok: true, status: 'scheduled' });
+				queuedWrites.push({ id, draftId: target.draftId, status: 'scheduled', query });
 			} else {
 				// retry: reset then publish inline, exactly like the single route.
 				if (target.remotePostId) {
@@ -332,9 +319,51 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 			}
 		}
 
-		for (const draftId of touchedDrafts) {
-			await refreshDraftStatus(locals.db, draftId);
+		if (queuedWrites.length) {
+			const outcomes = await batchQueries(
+				locals.db,
+				queuedWrites.map((write) => write.query)
+			);
+			const failedWrites: typeof queuedWrites = [];
+			for (const [index, write] of queuedWrites.entries()) {
+				const updated = outcomes[index] as Array<{ id: string }>;
+				if (updated?.length) {
+					touchedDrafts.add(write.draftId);
+					results.push({ id: write.id, ok: true, status: write.status });
+				} else {
+					failedWrites.push(write);
+				}
+			}
+			if (failedWrites.length) {
+				const current = await locals.db
+					.select()
+					.from(publishTargets)
+					.where(
+						inArray(
+							publishTargets.id,
+							failedWrites.map((write) => write.id)
+						)
+					);
+				const currentById = new Map(current.map((target) => [target.id, target]));
+				for (const write of failedWrites) {
+					const latest = currentById.get(write.id);
+					if (write.status === 'cancelled' && latest?.status === 'cancelled') {
+						results.push({ id: write.id, ok: true, status: 'cancelled' });
+					} else if (latest?.remotePostId || latest?.status === 'published') {
+						results.push({ id: write.id, ok: false, error: 'Already published' });
+					} else {
+						results.push({ id: write.id, ok: false, error: 'Already publishing' });
+					}
+				}
+			}
 		}
+		await refreshDraftStatuses(locals.db, [...touchedDrafts]);
+		const resultOrder = new Map(ids.map((id, index) => [id, index]));
+		results.sort(
+			(a, b) =>
+				(resultOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
+				(resultOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER)
+		);
 		const failed = results.filter((r) => !r.ok);
 		return ok({ results, failed });
 	} catch (err) {

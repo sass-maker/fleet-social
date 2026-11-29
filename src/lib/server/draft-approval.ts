@@ -1,6 +1,6 @@
 import { and, eq, exists, gt, inArray, or } from 'drizzle-orm';
 import { isFleetProjectId } from '$lib/domain/fleet-projects';
-import { first, type AppDb } from './db/client';
+import { batchQueries, first, type AppDb } from './db/client';
 import {
 	connections,
 	draftMedia,
@@ -35,6 +35,59 @@ export async function approvalSnapshot(db: AppDb, draftId: string) {
 		db.select().from(draftMedia).where(eq(draftMedia.draftId, draftId)),
 		db.select().from(connections).where(inArray(connections.id, destinations))
 	]);
+	return buildApprovalSnapshot(draft, variants, media, destinationRows);
+}
+
+export async function approvalSnapshots(db: AppDb, draftIds: string[]) {
+	const ids = [...new Set(draftIds)];
+	if (!ids.length) return new Map<string, Awaited<ReturnType<typeof approvalSnapshot>>>();
+	const [draftRows, variants, media] = (await batchQueries(db, [
+		db.select().from(drafts).where(inArray(drafts.id, ids)),
+		db.select().from(draftVariants).where(inArray(draftVariants.draftId, ids)),
+		db.select().from(draftMedia).where(inArray(draftMedia.draftId, ids))
+	])) as [
+		(typeof drafts.$inferSelect)[],
+		(typeof draftVariants.$inferSelect)[],
+		(typeof draftMedia.$inferSelect)[]
+	];
+	const connectionsById = new Map<string, typeof connections.$inferSelect>();
+	const destinationIds = [
+		...new Set(draftRows.flatMap((draft) => selectedIds(draft.selectedConnectionIds)))
+	];
+	if (destinationIds.length) {
+		const rows = await db.select().from(connections).where(inArray(connections.id, destinationIds));
+		for (const row of rows) connectionsById.set(row.id, row);
+	}
+	const byDraft = new Map<string, Awaited<ReturnType<typeof approvalSnapshot>>>();
+	for (const draft of draftRows) {
+		const selected = selectedIds(draft.selectedConnectionIds);
+		if (!isFleetProjectId(draft.projectId) || !selected.length) {
+			byDraft.set(draft.id, null);
+			continue;
+		}
+		byDraft.set(
+			draft.id,
+			await buildApprovalSnapshot(
+				draft,
+				variants.filter((row) => row.draftId === draft.id),
+				media.filter((row) => row.draftId === draft.id),
+				selected.flatMap((id) => {
+					const row = connectionsById.get(id);
+					return row ? [row] : [];
+				})
+			)
+		);
+	}
+	return byDraft;
+}
+
+async function buildApprovalSnapshot(
+	draft: typeof drafts.$inferSelect,
+	variants: (typeof draftVariants.$inferSelect)[],
+	media: (typeof draftMedia.$inferSelect)[],
+	destinationRows: (typeof connections.$inferSelect)[]
+) {
+	const destinations = selectedIds(draft.selectedConnectionIds);
 	const destinationIdentities = destinationRows
 		.map((connection) => {
 			const meta = parseConnectionMeta(connection.metaJson);

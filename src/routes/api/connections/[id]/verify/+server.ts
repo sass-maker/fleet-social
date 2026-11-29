@@ -116,10 +116,13 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					}
 				} catch (err) {
 					if ((err as { status?: number } | null)?.status === 401) {
-						await locals.db
+						const expired = await locals.db
 							.update(connections)
 							.set({ status: 'expired', updatedAt: new Date() })
-							.where(observedWhere());
+							.where(observedWhere())
+							.returning({ id: connections.id });
+						if (!expired.length)
+							return fail('Account changed while verifying — reload and try again', 409);
 						return fail('Token expired — reconnect', 401);
 					}
 				}
@@ -171,10 +174,13 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					}
 				} catch (err) {
 					if ((err as { status?: number } | null)?.status === 401) {
-						await locals.db
+						const expired = await locals.db
 							.update(connections)
 							.set({ status: 'expired', updatedAt: new Date() })
-							.where(observedWhere());
+							.where(observedWhere())
+							.returning({ id: connections.id });
+						if (!expired.length)
+							return fail('Account changed while verifying — reload and try again', 409);
 						return fail('Token expired — reconnect', 401);
 					}
 				}
@@ -299,7 +305,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 			const account = await instagramAccount(refreshed);
 			if (creds.instagramUserId && account.id !== creds.instagramUserId)
 				return fail('Instagram account changed — reconnect the original account', 409);
-			await locals.db
+			const updated = await locals.db
 				.update(connections)
 				.set({
 					status: 'active',
@@ -311,14 +317,17 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					),
 					updatedAt: new Date()
 				})
-				.where(observedWhere());
+				.where(observedWhere())
+				.returning({ id: connections.id });
+			if (!updated.length)
+				return fail('Account changed while verifying — reload and try again', 409);
 		} else if (conn.platform === 'youtube') {
 			const refreshed = await getProvider('youtube').refreshIfNeeded!(creds);
 			const channel = await youtubeChannel(refreshed);
 			if (creds.youtubeChannelId && channel.id !== creds.youtubeChannelId) {
 				return fail('YouTube channel changed — reconnect the original channel', 409);
 			}
-			await locals.db
+			const updated = await locals.db
 				.update(connections)
 				.set({
 					status: 'active',
@@ -331,7 +340,10 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					),
 					updatedAt: new Date()
 				})
-				.where(observedWhere());
+				.where(observedWhere())
+				.returning({ id: connections.id });
+			if (!updated.length)
+				return fail('Account changed while verifying — reload and try again', 409);
 		} else if (conn.platform === 'mastodon' && creds.instanceUrl && creds.accessToken) {
 			// Re-normalize + re-block stored instances (fail closed on poisoned rows).
 			const instanceUrl = sanitizeMastodonInstanceUrl(creds.instanceUrl);
@@ -339,10 +351,13 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 				headers: { Authorization: `Bearer ${creds.accessToken}` }
 			});
 			if (res.status === 401 || res.status === 403) {
-				await locals.db
+				const expired = await locals.db
 					.update(connections)
 					.set({ status: 'expired', updatedAt: new Date() })
-					.where(observedWhere());
+					.where(observedWhere())
+					.returning({ id: connections.id });
+				if (!expired.length)
+					return fail('Account changed while verifying — reload and try again', 409);
 				return fail('Mastodon token expired — reconnect', 401);
 			}
 			if (!res.ok) {
@@ -350,10 +365,13 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 				// does not flap a healthy connection to `expired`.
 				return fail('Mastodon verify temporarily unavailable', 502);
 			}
-			await locals.db
+			const updated = await locals.db
 				.update(connections)
 				.set({ status: 'active', updatedAt: new Date() })
-				.where(observedWhere());
+				.where(observedWhere())
+				.returning({ id: connections.id });
+			if (!updated.length)
+				return fail('Account changed while verifying — reload and try again', 409);
 		}
 		return ok({ ok: true, status: 'active' });
 	} catch (err) {
@@ -362,10 +380,13 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 		// healthy connection to `expired`.
 		const status = (err as { status?: number } | null)?.status;
 		if (status === 401 || status === 403) {
-			await locals.db
+			const expired = await locals.db
 				.update(connections)
 				.set({ status: 'expired', updatedAt: new Date() })
-				.where(observedWhere());
+				.where(observedWhere())
+				.returning({ id: connections.id });
+			if (!expired.length)
+				return fail('Account changed while verifying — reload and try again', 409);
 		}
 		return handleError(err);
 	}

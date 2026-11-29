@@ -7,10 +7,10 @@ export function createD1Db(d1: D1Database) {
 }
 
 /**
- * Run independent reads in a single database round trip (one D1 batch call in
- * prod, one libsql batch call in tests). Drizzle types batch results as
- * unknown[], so callers destructure and cast positionally. Reads only: a
- * failed statement fails the whole batch.
+ * Run independent statements in one database round trip (one D1 batch call in
+ * prod, one libsql batch call in tests). D1 applies the batch transactionally;
+ * callers can use conditional writes to report per-row conflicts. Drizzle
+ * types batch results as unknown[], so callers cast the positional results.
  */
 export async function batchQueries(db: AppDb, queries: unknown[]): Promise<unknown[]> {
 	const capable = db as unknown as { batch: (q: unknown[]) => Promise<unknown[]> };

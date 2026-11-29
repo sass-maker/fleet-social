@@ -1,6 +1,6 @@
 import { isRedirect, redirect } from '@sveltejs/kit';
 import type { RequestHandler } from '@sveltejs/kit';
-import { and, eq, gt, inArray, or } from 'drizzle-orm';
+import { and, eq, gt, inArray, notExists, or, type SQL } from 'drizzle-orm';
 import type { PlatformId } from '$lib/domain/platforms';
 import { SESSION_COOKIE } from './auth';
 import { encryptJson } from './crypto';
@@ -97,10 +97,34 @@ export async function hasPotentialDeliveryForConnection(db: AppDb, connectionId:
 	);
 }
 
+export function noPotentialDeliveryCondition(db: AppDb, connectionId: string): SQL {
+	return notExists(
+		db
+			.select({ id: publishTargets.id })
+			.from(publishTargets)
+			.where(
+				and(
+					eq(publishTargets.connectionId, connectionId),
+					or(
+						gt(publishTargets.attemptCount, 0),
+						inArray(publishTargets.status, [
+							'pending',
+							'scheduled',
+							'failed',
+							'publishing',
+							'uncertain'
+						])
+					)
+				)
+			)
+	);
+}
+
 export async function updateConnectionIfSnapshot(
 	db: AppDb,
 	observed: typeof connections.$inferSelect,
-	data: Partial<typeof connections.$inferInsert>
+	data: Partial<typeof connections.$inferInsert>,
+	guard?: SQL
 ): Promise<typeof connections.$inferSelect | null> {
 	const changed = await db
 		.update(connections)
@@ -112,7 +136,8 @@ export async function updateConnectionIfSnapshot(
 				eq(connections.credentialsEncrypted, observed.credentialsEncrypted),
 				eq(connections.metaJson, observed.metaJson),
 				eq(connections.status, observed.status),
-				eq(connections.updatedAt, observed.updatedAt)
+				eq(connections.updatedAt, observed.updatedAt),
+				...(guard ? [guard] : [])
 			)
 		)
 		.returning();
@@ -160,6 +185,20 @@ export function createOAuthCallback(opts: OAuthCallbackOptions): RequestHandler 
 		}
 
 		try {
+			// Snapshot the destination before the provider exchange. If an older
+			// OAuth callback finishes after a newer reconnect, its CAS must lose.
+			const observedCandidates = await locals.db
+				.select()
+				.from(connections)
+				.where(
+					and(
+						eq(connections.userId, pending.userId),
+						eq(connections.platform, opts.platform),
+						...(opts.matchInstanceUrl
+							? [eq(connections.instanceUrl, pending.instanceUrl || '')]
+							: [])
+					)
+				);
 			const exchanged = await opts.complete({ pending, code, db: locals.db, env: locals.env });
 			const encrypted = await encryptJson(exchanged.credentials, locals.env.APP_ENCRYPTION_KEY);
 			const now = new Date();
@@ -173,36 +212,28 @@ export function createOAuthCallback(opts: OAuthCallbackOptions): RequestHandler 
 				status: 'active' as const,
 				updatedAt: now
 			};
-			const candidates = await locals.db
-				.select()
-				.from(connections)
-				.where(
-					and(
-						eq(connections.userId, pending.userId),
-						eq(connections.platform, opts.platform),
-						...(opts.matchInstanceUrl
-							? [eq(connections.instanceUrl, exchanged.instanceUrl || '')]
-							: [])
-					)
-				);
 			let existing = findExistingConnection(
-				candidates,
+				observedCandidates,
 				exchanged.handle || '',
 				opts.accountIdKey ? exchanged.meta[opts.accountIdKey] : undefined,
 				opts.accountIdKey
 			);
+			let identityRepairGuard: SQL | undefined;
 			if (
 				existing &&
 				opts.accountIdKey &&
 				typeof exchanged.meta[opts.accountIdKey] === 'string' &&
 				exchanged.meta[opts.accountIdKey] &&
-				!parseJson<Record<string, unknown>>(existing.metaJson, {})[opts.accountIdKey] &&
-				(await hasPotentialDeliveryForConnection(locals.db, existing.id))
+				!parseJson<Record<string, unknown>>(existing.metaJson, {})[opts.accountIdKey]
 			) {
-				existing = undefined;
+				if (await hasPotentialDeliveryForConnection(locals.db, existing.id)) {
+					existing = undefined;
+				} else {
+					identityRepairGuard = noPotentialDeliveryCondition(locals.db, existing.id);
+				}
 			}
 			if (existing) {
-				if (!(await updateConnectionIfSnapshot(locals.db, existing, data)))
+				if (!(await updateConnectionIfSnapshot(locals.db, existing, data, identityRepairGuard)))
 					throw new Error('Account changed during reconnect; try connecting again');
 			} else {
 				await locals.db.insert(connections).values({

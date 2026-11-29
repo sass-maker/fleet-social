@@ -37,6 +37,37 @@ export type EnsuredTarget = {
 };
 
 const REUSABLE_STATUSES = ['pending', 'scheduled', 'failed', 'cancelled'] as const;
+const PROVIDER_ID_KEYS: Record<string, string> = {
+	instagram: 'instagramUserId',
+	threads: 'threadsUserId',
+	youtube: 'youtubeChannelId',
+	linkedin: 'personUrn',
+	x: 'xUserId',
+	bluesky: 'did',
+	mastodon: 'mastodonAccountId'
+};
+
+function providerDestinationKey(connection: {
+	platform: string;
+	instanceUrl: string | null;
+	handle: string | null;
+	metaJson: string | null;
+}): string {
+	let meta: Record<string, unknown> = {};
+	try {
+		meta = JSON.parse(connection.metaJson ?? '{}') as Record<string, unknown>;
+	} catch {
+		// A malformed legacy row falls back to its handle and instance identity.
+	}
+	const idKey = PROVIDER_ID_KEYS[connection.platform];
+	const providerId = idKey ? meta[idKey] : null;
+	const instance = connection.platform === 'mastodon' ? (connection.instanceUrl ?? '') : '';
+	const account =
+		typeof providerId === 'string' && providerId
+			? `id:${providerId}`
+			: `handle:${(connection.handle ?? '').trim().replace(/^@/, '').toLowerCase()}`;
+	return `${connection.platform}\u0000${instance}\u0000${account}`;
+}
 
 function timeMs(value: Date | string | number | null | undefined): number {
 	if (value instanceof Date) return value.getTime();
@@ -366,6 +397,12 @@ export async function scheduleApprovedTargetsAtomically(
 		}>;
 	}
 ): Promise<PublishTargetRow[]> {
+	const destinationKeys = input.expectedConnections.map(providerDestinationKey);
+	if (new Set(destinationKeys).size !== destinationKeys.length) {
+		throw Object.assign(new Error('Duplicate provider destination in approved selection'), {
+			status: 409
+		});
+	}
 	const variants = await db
 		.select()
 		.from(draftVariants)

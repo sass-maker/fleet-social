@@ -147,6 +147,38 @@ describe('POST /api/connections/[id]/verify — session only, gate before write'
 		vi.unstubAllGlobals();
 	});
 
+	it('reports a conflict when the account changes during provider verification', async () => {
+		const conn = await addConnection(ownerId, {
+			credentialsEncrypted: await encryptJson(
+				{ instanceUrl: 'https://mastodon.example', accessToken: 'old-token' },
+				TEST_ENV.APP_ENCRYPTION_KEY
+			)
+		});
+		const replacement = await encryptJson(
+			{ instanceUrl: 'https://mastodon.example', accessToken: 'replacement-token' },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () => {
+				await db
+					.update(connections)
+					.set({ credentialsEncrypted: replacement, status: 'expired', updatedAt: new Date() })
+					.where(eq(connections.id, conn));
+				return Response.json({ id: '1', username: 'me', display_name: 'Me' });
+			})
+		);
+
+		const res = await verify(conn);
+
+		expect(res.status).toBe(409);
+		expect(await statusOf(conn)).toMatchObject({
+			status: 'expired',
+			credentialsEncrypted: replacement
+		});
+		vi.unstubAllGlobals();
+	});
+
 	it('syncs a verified Threads account id into metadata and credentials', async () => {
 		const conn = await addConnection(ownerId, {
 			platform: 'threads',
@@ -215,7 +247,7 @@ describe('POST /api/connections/[id]/verify — session only, gate before write'
 		);
 
 		const res = await verify(conn);
-		expect(res.status).toBe(401);
+		expect(res.status).toBe(409);
 		expect(await statusOf(conn)).toMatchObject({
 			status: 'active',
 			credentialsEncrypted: replacement
