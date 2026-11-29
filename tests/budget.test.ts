@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { createClient } from '@libsql/client';
+import { createClient } from '@libsql/client/node';
 import {
 	countingD1,
 	countingFetch,

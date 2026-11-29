@@ -4,7 +4,7 @@ const publicDocumentPaths = Object.keys(
 	JSON.parse(readFileSync('src/lib/server/public-documents.generated.json', 'utf8'))
 );
 const dest = '.svelte-kit/cloudflare/_worker.js';
-let src = readFileSync(dest, 'utf8');
+const src = readFileSync(dest, 'utf8');
 if (src.includes('__COGSEND_HANDLERS__')) process.exit(0);
 
 const handlers = `
@@ -92,10 +92,11 @@ export default {
 };
 `;
 
-const replaced = src.replace(/export\s*\{\s*worker_default as default\s*\};?/, handlers);
-if (replaced === src) {
+const defaultExport = /^export default \{/m;
+if (!defaultExport.test(src)) {
 	console.error('wrap-worker: could not find default export to wrap');
 	process.exit(1);
 }
-writeFileSync(dest, replaced);
+const worker = src.replace(defaultExport, 'const worker_default = {');
+writeFileSync(dest, worker + handlers);
 console.log('wrap-worker: attached scheduled + queue handlers');

@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { createClient, type Client } from '@libsql/client';
+import { createClient, type Client } from '@libsql/client/node';
 import {
 	ensureSchema,
 	ensureSchemaOnce,

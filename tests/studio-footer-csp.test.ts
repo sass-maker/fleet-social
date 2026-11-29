@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import config from '../svelte.config.js';
+import config from '../scripts/sveltekit-config.mjs';
 
 describe('optional shared feedback CSP', () => {
 	it('allows only the maintained collector assets and API paths', () => {
-		const directives = config.kit?.csp?.directives;
+		const directives = config.csp?.directives;
 		if (!directives) throw new Error('Feedback CSP is missing');
 		expect(directives['script-src']).toEqual([
 			'self',

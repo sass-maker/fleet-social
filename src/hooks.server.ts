@@ -1,10 +1,11 @@
+import { env as workerEnv, waitUntil } from 'cloudflare:workers';
 import {
 	handlePublicDocuments,
 	advertisePublicDocument,
 	publicDocumentOrigin,
 	publicDocumentPaths
 } from '$lib/server/public-documents';
-import type { Handle } from '@sveltejs/kit';
+import type { Handle } from '@sveltejs/kit/hooks';
 import { json } from '@sveltejs/kit';
 import { eq } from 'drizzle-orm';
 import {
@@ -385,18 +386,25 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 };
 
 export const handle: Handle = async (input) => {
+	// The Cloudflare adapter exposes its bindings through the Worker module.
+	const event = input.event.platform
+		? input.event
+		: {
+				...input.event,
+				platform: { env: workerEnv, ctx: { waitUntil }, caches: globalThis.caches }
+			};
 	const startedAt = performance.now();
 	let response: Response;
 	try {
-		response = await handleRequest(input);
+		response = await handleRequest({ ...input, event });
 	} catch (error) {
-		recordEndpointRequest(input.event, 500, performance.now() - startedAt);
+		recordEndpointRequest(event, 500, performance.now() - startedAt);
 		throw error;
 	}
-	recordEndpointRequest(input.event, response.status, performance.now() - startedAt);
+	recordEndpointRequest(event, response.status, performance.now() - startedAt);
 	return advertisePublicDocument(
-		input.event.request,
+		event.request,
 		response,
-		publicDocumentOrigin(input.event.request, input.event.platform?.env?.APP_URL)
+		publicDocumentOrigin(event.request, event.platform?.env?.APP_URL)
 	);
 };

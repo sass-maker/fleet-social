@@ -12,7 +12,7 @@ declare global {
 	namespace App {
 		interface Platform {
 			env: Env;
-			ctx: ExecutionContext;
+			ctx: Pick<ExecutionContext, 'waitUntil'>;
 			caches: CacheStorage;
 			cf?: IncomingRequestCfProperties;
 		}

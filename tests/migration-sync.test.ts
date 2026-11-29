@@ -12,7 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createClient } from '@libsql/client';
+import { createClient } from '@libsql/client/node';
 import { INIT_SQL } from '$lib/server/db/init-sql';
 import {
 	D1_MIGRATIONS_DDL,

@@ -72,11 +72,12 @@ export function findExistingConnection<
 export function createOAuthCallback(opts: OAuthCallbackOptions): RequestHandler {
 	return async ({ url, locals, cookies }) => {
 		const appUrl = locals.env.APP_URL.replace(/\/$/, '');
+		const external = [new URL(appUrl).origin];
 		const code = url.searchParams.get('code');
 		const state = url.searchParams.get('state');
 		const error = url.searchParams.get('error');
-		if (error) redirect(302, `${appUrl}/accounts?error=${encodeURIComponent(error)}`);
-		if (!code || !state) redirect(302, `${appUrl}/accounts?error=missing_code`);
+		if (error) redirect(302, `${appUrl}/accounts?error=${encodeURIComponent(error)}`, { external });
+		if (!code || !state) redirect(302, `${appUrl}/accounts?error=missing_code`, { external });
 
 		const candidate = splitOAuthState(state);
 		const pending = candidate
@@ -98,7 +99,7 @@ export function createOAuthCallback(opts: OAuthCallbackOptions): RequestHandler 
 			wrongProvider
 		) {
 			if (pending) await locals.db.delete(oauthPending).where(eq(oauthPending.id, pending.id));
-			redirect(302, `${appUrl}/accounts?error=oauth_expired`);
+			redirect(302, `${appUrl}/accounts?error=oauth_expired`, { external });
 		}
 
 		try {
@@ -145,11 +146,11 @@ export function createOAuthCallback(opts: OAuthCallbackOptions): RequestHandler 
 				});
 			}
 			await locals.db.delete(oauthPending).where(eq(oauthPending.id, pending.id));
-			redirect(302, `${appUrl}/accounts?connected=${opts.platform}`);
+			redirect(302, `${appUrl}/accounts?connected=${opts.platform}`, { external });
 		} catch (e) {
 			if (isRedirect(e)) throw e;
 			const message = e instanceof Error ? e.message : 'oauth_failed';
-			redirect(302, `${appUrl}/accounts?error=${encodeURIComponent(message)}`);
+			redirect(302, `${appUrl}/accounts?error=${encodeURIComponent(message)}`, { external });
 		}
 	};
 }

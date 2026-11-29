@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createClient, type Client } from '@libsql/client';
+import { createClient, type Client } from '@libsql/client/node';
 import { handle } from '../src/hooks.server';
 import { createD1Db } from '$lib/server/db/client';
 import { rotateTickToken } from '$lib/server/tick-token';
