@@ -170,7 +170,7 @@ describe('draft selected accounts', () => {
 			const locals = localsFor();
 			return draftGET({
 				params: { id },
-				url: new URL('https://fleet.example/api/drafts/example?include=approval'),
+				url: new URL('https://fleet.example/api/drafts/example?view=approval'),
 				locals: { ...locals, user: { ...locals.user, id: owner }, apiKeyScopes: scopes }
 			} as never) as Promise<Response>;
 		};
@@ -183,12 +183,22 @@ describe('draft selected accounts', () => {
 		});
 		await approveDraft(db, id, userId);
 		const approved = await readApproval(['read']);
-		const { approval } = await approved.json();
+		const approvedBody = await approved.json();
+		expect(approvedBody).not.toHaveProperty('draft');
+		const { approval } = approvedBody;
 		expect(approval.revision).toMatch(/^[a-f0-9]{64}$/);
 		expect(approval.approvedAt).toBeTruthy();
 		expect(approval.destinationIds).toEqual([connA]);
 		expect((await readApproval(['intake'])).status).toBe(403);
 		expect((await readApproval(['read'], 'another-owner')).status).toBe(404);
+
+		await db.update(connections).set({ status: 'disconnected' }).where(eq(connections.id, connA));
+		try {
+			const disconnected = await readApproval(['read']);
+			expect((await disconnected.json()).approval.revision).toBeNull();
+		} finally {
+			await db.update(connections).set({ status: 'active' }).where(eq(connections.id, connA));
+		}
 
 		await patchDraft(id, { baseBody: 'changed after review' });
 		const edited = await readApproval(['read']);

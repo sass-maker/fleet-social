@@ -86,9 +86,11 @@ export async function approvalProblem(
 	return null;
 }
 
-export async function approveDraft(db: AppDb, draftId: string, userId: string) {
-	const snapshot = await approvalSnapshot(db, draftId);
-	if (!snapshot || snapshot.draft.userId !== userId) return null;
+export async function approvalDestinationsAreActive(
+	db: AppDb,
+	userId: string,
+	destinationIds: string[]
+): Promise<boolean> {
 	const active = await db
 		.select({ id: connections.id })
 		.from(connections)
@@ -96,10 +98,16 @@ export async function approveDraft(db: AppDb, draftId: string, userId: string) {
 			and(
 				eq(connections.userId, userId),
 				eq(connections.status, 'active'),
-				inArray(connections.id, snapshot.destinations)
+				inArray(connections.id, destinationIds)
 			)
 		);
-	if (active.length !== snapshot.destinations.length) return null;
+	return active.length === destinationIds.length;
+}
+
+export async function approveDraft(db: AppDb, draftId: string, userId: string) {
+	const snapshot = await approvalSnapshot(db, draftId);
+	if (!snapshot || snapshot.draft.userId !== userId) return null;
+	if (!(await approvalDestinationsAreActive(db, userId, snapshot.destinations))) return null;
 	const approvedAt = new Date();
 	await db
 		.update(drafts)

@@ -56,6 +56,10 @@ curl -s -X POST "$APP_URL/api/drafts/DRAFT_ID/publish" \
 - Do not call `/api/targets/:id/retry` unless the row is `failed` (or a stuck `publishing` older than 15 minutes).
 - Schedule returns **409** if that account is already published or still publishing. Check `error`, `alreadyPublished`, and `inFlight` instead of treating HTTP 200 as "it was scheduled".
 
+## Read an approval revision
+
+GET /api/drafts/:id?view=approval returns an approval record for a reader of the owned draft. The response contains the current approved revision hash, approval time and exact destination IDs while the draft still matches its approval and all selected connections are active. Otherwise the revision and approval time are null and the destination list is empty. An intake-only key cannot read it. Use this separate view when an agent needs to check approval before proposing a delivery.
+
 # Fleet Social draft intake
 
 Fleet product feeds should use a key with only the `intake` scope, generated in Settings. It can call `POST /api/drafts` and cannot approve, schedule, publish, or reconcile outcomes. The instance has one active API key, so generating an intake key replaces any existing API key; browser sessions remain separate.

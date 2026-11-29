@@ -3,7 +3,11 @@ import type { RequestHandler } from './$types';
 import { isFleetProjectId } from '$lib/domain/fleet-projects';
 import { parseDraftBody, parseDraftTitle } from '$lib/domain/validation/draft-fields';
 import { first } from '$lib/server/db/client';
-import { approvalSnapshot, approvedRevision } from '$lib/server/draft-approval';
+import {
+	approvalDestinationsAreActive,
+	approvalSnapshot,
+	approvedRevision
+} from '$lib/server/draft-approval';
 import { draftMedia, drafts, publishTargets } from '$lib/server/db/schema';
 import { loadOwnedDraft } from '$lib/server/draft-record';
 import { deleteMediaObjects } from '$lib/server/media';
@@ -16,23 +20,33 @@ export const GET: RequestHandler = async ({ params, locals, url }) => {
 	try {
 		const user = requireUser(locals.user);
 		requireScope(locals, 'read');
-		const draft = await loadOwnedDraft(locals.db, params.id, user.id);
-		if (!draft) return fail('Not found', 404);
-		if (url.searchParams.get('include') === 'approval') {
+		if (url.searchParams.get('view') === 'approval') {
+			const owned = await first(
+				locals.db
+					.select({ id: drafts.id })
+					.from(drafts)
+					.where(and(eq(drafts.id, params.id), eq(drafts.userId, user.id)))
+			);
+			if (!owned) return fail('Not found', 404);
 			const snapshot = await approvalSnapshot(locals.db, params.id);
 			const revision = approvedRevision(snapshot);
-			return ok({
-				draft,
-				approval:
-					snapshot && revision
-						? {
-								revision,
-								approvedAt: snapshot.draft.approvedAt,
-								destinationIds: snapshot.destinations
-							}
-						: { revision: null, approvedAt: null, destinationIds: [] }
-			});
+			if (
+				snapshot &&
+				revision &&
+				(await approvalDestinationsAreActive(locals.db, user.id, snapshot.destinations))
+			) {
+				return ok({
+					approval: {
+						revision,
+						approvedAt: snapshot.draft.approvedAt,
+						destinationIds: snapshot.destinations
+					}
+				});
+			}
+			return ok({ approval: { revision: null, approvedAt: null, destinationIds: [] } });
 		}
+		const draft = await loadOwnedDraft(locals.db, params.id, user.id);
+		if (!draft) return fail('Not found', 404);
 		return ok({ draft });
 	} catch (err) {
 		return handleError(err);
