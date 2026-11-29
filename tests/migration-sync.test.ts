@@ -172,6 +172,7 @@ function rowFor(state: ReturnType<typeof readState>) {
 	for (const [table, idx] of state.indexes) {
 		row[`${table}_idx`] = [...idx].map(([name, unique]) => `${name}:${unique ? 1 : 0}`).join(' ');
 	}
+	row.triggers = [...state.triggers].join(' ');
 	return row;
 }
 

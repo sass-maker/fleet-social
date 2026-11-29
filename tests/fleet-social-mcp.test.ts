@@ -27,7 +27,13 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 			})
 		)
 		.mockResolvedValueOnce(Response.json({ detail: 'not exposed' }, { status: 409 }));
-	const server = buildFleetSocialMcp({ baseUrl, token, fetchImpl });
+	const server = buildFleetSocialMcp({
+		baseUrl,
+		token,
+		accessClientId: 'fixture-access-id',
+		accessClientSecret: 'fixture-access-secret',
+		fetchImpl
+	});
 	const client = new Client({ name: 'fleet-social-test', version: '1' });
 	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 	await server.connect(serverTransport);
@@ -57,7 +63,11 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		expect(url.toString()).toBe(baseUrl + '/api/drafts/draft-a/schedule');
 		expect(options).toMatchObject({
 			method: 'POST',
-			headers: { Authorization: 'Bearer ' + token },
+			headers: {
+				Authorization: 'Bearer ' + token,
+				'CF-Access-Client-Id': 'fixture-access-id',
+				'CF-Access-Client-Secret': 'fixture-access-secret'
+			},
 			redirect: 'error'
 		});
 		const { draftId, ...body } = schedule;
@@ -67,6 +77,16 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		const stale = await client.callTool({ name: 'schedule_approved_draft', arguments: schedule });
 		expect(stale.isError).toBe(true);
 		expect(JSON.stringify(stale)).not.toContain('not exposed');
+		const overCap = await client.callTool({
+			name: 'schedule_approved_draft',
+			arguments: {
+				...schedule,
+				connectionIds: Array.from({ length: 11 }, (_, index) => `destination-${index}`)
+			}
+		});
+		expect(overCap.isError).toBe(true);
+		expect(JSON.stringify(overCap)).toContain('at most 10');
+		expect(fetchImpl).toHaveBeenCalledTimes(3);
 	} finally {
 		await client.close();
 		await server.close();

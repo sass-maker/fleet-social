@@ -1,8 +1,15 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { newId, type AppDb } from '$lib/server/db/client';
-import { approvalSnapshot, approveDraft } from '$lib/server/draft-approval';
-import { connections, drafts, publishAttempts, publishTargets, users } from '$lib/server/db/schema';
+import { approvalSnapshot, approveDraft, approveDraftSnapshot } from '$lib/server/draft-approval';
+import {
+	connections,
+	draftVariants,
+	drafts,
+	publishAttempts,
+	publishTargets,
+	users
+} from '$lib/server/db/schema';
 import { createTestDb, createTestMedia, TEST_ENV } from '$lib/server/db/test';
 import { GET as draftGET, PATCH as draftPATCH } from '../src/routes/api/drafts/[id]/+server';
 import { POST as draftsPOST } from '../src/routes/api/drafts/+server';
@@ -10,7 +17,7 @@ import { POST as duplicatePOST } from '../src/routes/api/drafts/[id]/duplicate/+
 
 import { publishTarget } from '$lib/server/publish';
 import { POST as schedulePOST } from '../src/routes/api/drafts/[id]/schedule/+server';
-import { scheduleApprovedTargetsAtomically } from '$lib/server/publish-plan';
+import { ensureTargets, scheduleApprovedTargetsAtomically } from '$lib/server/publish-plan';
 
 describe('draft selected accounts', () => {
 	let db: AppDb;
@@ -243,6 +250,119 @@ describe('draft selected accounts', () => {
 		expect(refused.status).toBe(409);
 	});
 
+	it('preserves legacy approval and an unpinned partial delivery for manual scheduling only', async () => {
+		const { body } = await createDraft({
+			baseBody: 'pre-upgrade approved copy',
+			selectedConnectionIds: [connA]
+		});
+		const id = body.draft.id;
+		const snapshot = await approvalSnapshot(db, id);
+		const legacyRevision = snapshot!.legacyHash;
+		await db
+			.update(drafts)
+			.set({ approvalHash: legacyRevision, approvedAt: new Date() })
+			.where(eq(drafts.id, id));
+		const now = new Date();
+		const staleAttemptAt = new Date(now.getTime() - 60 * 60_000);
+		const targetId = newId();
+		await db.insert(publishTargets).values({
+			id: targetId,
+			draftId: id,
+			connectionId: connA,
+			status: 'scheduled',
+			scheduledFor: staleAttemptAt,
+			attemptCount: 1,
+			createdAt: staleAttemptAt,
+			updatedAt: staleAttemptAt
+		});
+		const [insertedTarget] = await db
+			.select()
+			.from(publishTargets)
+			.where(eq(publishTargets.id, targetId));
+		expect(insertedTarget).toMatchObject({ status: 'scheduled', attemptCount: 1, jobId: null });
+		const [connection] = await db.select().from(connections).where(eq(connections.id, connA));
+		const resumed = await ensureTargets(
+			db,
+			id,
+			[connection],
+			'schedule',
+			new Date(now.getTime() + 60_000),
+			now,
+			legacyRevision,
+			true
+		);
+		expect(resumed).toHaveLength(1);
+		expect(resumed[0].target.id).toBe(targetId);
+		expect(resumed[0].target.approvalRevision).toBe(legacyRevision);
+	});
+
+	it('does not clear a pinned revision when a legacy reuse omits it', async () => {
+		const { body } = await createDraft({ baseBody: 'pinned copy', selectedConnectionIds: [connA] });
+		const id = body.draft.id;
+		await approveDraft(db, id, userId);
+		const revision = (await approvalSnapshot(db, id))!.hash;
+		const now = new Date();
+		const targetId = newId();
+		await db.insert(publishTargets).values({
+			id: targetId,
+			draftId: id,
+			connectionId: connA,
+			status: 'failed',
+			approvalRevision: revision,
+			attemptCount: 1,
+			createdAt: now,
+			updatedAt: new Date(now.getTime() - 60 * 60_000)
+		});
+		const [connection] = await db.select().from(connections).where(eq(connections.id, connA));
+		const reused = await ensureTargets(
+			db,
+			id,
+			[connection],
+			'schedule',
+			new Date(now.getTime() + 60_000),
+			now
+		);
+		expect(reused[0].target.approvalRevision).toBe(revision);
+	});
+
+	it('returns a legacy conflict when scheduling an already-published destination', async () => {
+		const { body } = await createDraft({
+			baseBody: 'already published',
+			selectedConnectionIds: [connA]
+		});
+		const id = body.draft.id;
+		await approveDraft(db, id, userId);
+		const now = new Date();
+		await db.insert(publishTargets).values({
+			id: newId(),
+			draftId: id,
+			connectionId: connA,
+			status: 'published',
+			remotePostId: 'already-posted',
+			attemptCount: 1,
+			createdAt: now,
+			updatedAt: now
+		});
+		const response = (await schedulePOST({
+			params: { id },
+			request: new Request('https://fleet.example/api/drafts/example/schedule', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					connectionIds: [connA],
+					runAt: new Date(now.getTime() + 60_000).toISOString()
+				})
+			}),
+			locals: { ...localsFor(), apiKeyScopes: ['write'] }
+		} as never)) as Response;
+		expect(response.status).toBe(409);
+		expect(await response.json()).toMatchObject({
+			error: 'Already published',
+			alreadyPublished: [connA],
+			inFlight: []
+		});
+	});
+
 	it('does not partially schedule strict destinations when one row is blocked', async () => {
 		const { body } = await createDraft({
 			baseBody: 'atomic schedule',
@@ -271,12 +391,88 @@ describe('draft selected accounts', () => {
 				runAt: new Date(now.getTime() + 60_000),
 				now,
 				revision: snapshot!.hash,
-				draftSelectedConnectionIds: JSON.stringify([connA, connB])
+				draftSelectedConnectionIds: JSON.stringify([connA, connB]),
+				approvalVersion: snapshot!.approvalVersion,
+				expectedConnections: snapshot!.destinationRows
 			})
 		).rejects.toMatchObject({ status: 409 });
 		const rows = await db.select().from(publishTargets).where(eq(publishTargets.draftId, id));
 		expect(rows).toHaveLength(1);
 		expect(rows[0].connectionId).toBe(connB);
+	});
+
+	it('rejects a strict schedule when a destination changes after the approval snapshot', async () => {
+		const { body } = await createDraft({
+			baseBody: 'identity-bound',
+			selectedConnectionIds: [connA]
+		});
+		const id = body.draft.id;
+		await approveDraft(db, id, userId);
+		const snapshot = await approvalSnapshot(db, id);
+		const now = new Date();
+		await db
+			.update(connections)
+			.set({ metaJson: JSON.stringify({ xUserId: 'different-provider-account' }) })
+			.where(eq(connections.id, connA));
+		const currentConns = await db.select().from(connections).where(eq(connections.id, connA));
+		await expect(
+			scheduleApprovedTargetsAtomically(db, {
+				draftId: id,
+				userId,
+				conns: currentConns,
+				runAt: new Date(now.getTime() + 60_000),
+				now,
+				revision: snapshot!.hash,
+				draftSelectedConnectionIds: snapshot!.draft.selectedConnectionIds ?? '',
+				approvalVersion: snapshot!.approvalVersion,
+				expectedConnections: snapshot!.destinationRows
+			})
+		).rejects.toMatchObject({ status: 409 });
+		expect(
+			await db.select().from(publishTargets).where(eq(publishTargets.draftId, id))
+		).toHaveLength(0);
+	});
+
+	it('rejects a strict schedule when variant content changes after approval', async () => {
+		const { body } = await createDraft({
+			baseBody: 'variant-bound',
+			selectedConnectionIds: [connA]
+		});
+		const id = body.draft.id;
+		const variantId = newId();
+		await db.insert(draftVariants).values({
+			id: variantId,
+			draftId: id,
+			platform: 'x',
+			body: 'reviewed variant',
+			optionsJson: '{}',
+			createdAt: new Date(),
+			updatedAt: new Date()
+		});
+		await approveDraft(db, id, userId);
+		const snapshot = await approvalSnapshot(db, id);
+		await db
+			.update(draftVariants)
+			.set({ body: 'edited variant' })
+			.where(eq(draftVariants.id, variantId));
+		const now = new Date();
+		const currentConns = await db.select().from(connections).where(eq(connections.id, connA));
+		await expect(
+			scheduleApprovedTargetsAtomically(db, {
+				draftId: id,
+				userId,
+				conns: currentConns,
+				runAt: new Date(now.getTime() + 60_000),
+				now,
+				revision: snapshot!.hash,
+				draftSelectedConnectionIds: snapshot!.draft.selectedConnectionIds ?? '',
+				approvalVersion: snapshot!.approvalVersion,
+				expectedConnections: snapshot!.destinationRows
+			})
+		).rejects.toMatchObject({ status: 409 });
+		expect(
+			await db.select().from(publishTargets).where(eq(publishTargets.draftId, id))
+		).toHaveLength(0);
 	});
 
 	it('invalidates an approval when a connection id is reused for another provider account', async () => {
@@ -374,6 +570,30 @@ describe('draft selected accounts', () => {
 		await patchDraft(id, { baseBody: 'changed after review' });
 		const edited = await readApproval(['read']);
 		expect((await edited.json()).approval.revision).toBeNull();
+	});
+
+	it('does not approve a stale variant snapshot when the child changes before the approval write', async () => {
+		const { body } = await createDraft({ baseBody: 'review me', selectedConnectionIds: [connA] });
+		const id = body.draft.id;
+		await db.insert(draftVariants).values({
+			id: newId(),
+			draftId: id,
+			platform: 'x',
+			body: 'approved copy',
+			optionsJson: '{}',
+			createdAt: new Date(),
+			updatedAt: new Date()
+		});
+		const reviewed = await approvalSnapshot(db, id);
+		const snapshotVersion = reviewed!.approvalVersion;
+		await db
+			.update(draftVariants)
+			.set({ body: 'changed after review' })
+			.where(eq(draftVariants.draftId, id));
+		expect(await approveDraftSnapshot(db, id, userId, reviewed)).toBeNull();
+		const current = await approvalSnapshot(db, id);
+		expect(current?.draft.approvedAt).toBeNull();
+		expect(current?.approvalVersion).toBeGreaterThan(snapshotVersion);
 	});
 
 	it('exposes the selection on GET and copies it on duplicate', async () => {

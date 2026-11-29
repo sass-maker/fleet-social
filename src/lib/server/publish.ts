@@ -48,6 +48,7 @@ import {
 	approvalSnapshotProblem,
 	approvedProviderIdentity
 } from './draft-approval';
+import type { PublishTargetRow } from './publish-plan';
 import { hasCurrentYouTubeConsent } from './youtube-consent';
 
 /** Scheduler stops auto-retrying a target after this many claims; manual retry stays available. */
@@ -673,7 +674,7 @@ export async function publishTarget(
 				target.approvalRevision
 			);
 			if (!approved || problem) throw new Error(problem ?? 'Draft not found');
-			if (conn.userId !== approved.draft.userId || conn.status !== 'active') {
+			if (conn.userId !== approved.draft.userId || conn.status === 'disconnected') {
 				throw new Error('The approved destination is no longer connected');
 			}
 			baseContent = normalizeDraftContent(
@@ -709,6 +710,9 @@ export async function publishTarget(
 		const baseFetch = options.fetchImpl ?? providerFetch;
 		const fetchImpl = options.budget ? countingFetch(baseFetch, options.budget) : baseFetch;
 		let workingCreds = creds;
+		let effectiveConn = conn;
+		let effectiveMeta: typeof meta = meta;
+		let credentialCiphertext = conn.credentialsEncrypted;
 		if (provider.refreshIfNeeded) {
 			workingCreds = await refreshWithStoredRetry(
 				db,
@@ -718,16 +722,19 @@ export async function publishTarget(
 				creds,
 				(c) => provider.refreshIfNeeded!(c, fetchImpl)
 			);
-			// Most publishes refresh nothing; writing the same credentials back
-			// would spend a call of the request's budget for no change.
 			if (JSON.stringify(workingCreds) !== JSON.stringify(creds)) {
-				await db
-					.update(connections)
-					.set({
-						credentialsEncrypted: await encryptJson(workingCreds, env.APP_ENCRYPTION_KEY),
-						updatedAt: new Date()
-					})
-					.where(eq(connections.id, conn.id));
+				const saved = await persistCredentialsIfCurrent(
+					db,
+					env,
+					target,
+					effectiveConn,
+					credentialCiphertext,
+					workingCreds
+				);
+				workingCreds = saved.credentials;
+				effectiveConn = saved.connection;
+				effectiveMeta = parseJson<typeof meta>(saved.connection.metaJson, {});
+				credentialCiphertext = saved.connection.credentialsEncrypted;
 			}
 		}
 
@@ -736,17 +743,21 @@ export async function publishTarget(
 		// correction permanent instead of re-deriving it on every retry, and
 		// proves the token works — so a stale `expired` flag clears too.
 		if (provider.alignCredentials) {
-			const aligned = await provider.alignCredentials(workingCreds, meta, fetchImpl);
+			const aligned = await provider.alignCredentials(workingCreds, effectiveMeta, fetchImpl);
 			if (aligned) {
-				workingCreds = aligned;
-				await db
-					.update(connections)
-					.set({
-						credentialsEncrypted: await encryptJson(aligned, env.APP_ENCRYPTION_KEY),
-						status: 'active',
-						updatedAt: new Date()
-					})
-					.where(eq(connections.id, conn.id));
+				const saved = await persistCredentialsIfCurrent(
+					db,
+					env,
+					target,
+					effectiveConn,
+					credentialCiphertext,
+					aligned,
+					true
+				);
+				workingCreds = saved.credentials;
+				effectiveConn = saved.connection;
+				effectiveMeta = parseJson<typeof meta>(saved.connection.metaJson, {});
+				credentialCiphertext = saved.connection.credentialsEncrypted;
 			}
 		}
 
@@ -770,9 +781,18 @@ export async function publishTarget(
 				!latestConnection ||
 				latestConnection.userId !== conn.userId ||
 				latestConnection.platform !== conn.platform ||
-				latestConnection.status !== 'active'
+				latestConnection.status === 'disconnected'
 			) {
 				throw new Error('The approved destination is no longer connected');
+			}
+			if (latestConnection.credentialsEncrypted !== credentialCiphertext) {
+				workingCreds = await decryptJson<ConnectionCredentials>(
+					latestConnection.credentialsEncrypted,
+					env.APP_ENCRYPTION_KEY
+				);
+				await assertApprovedCredentials(db, target, latestConnection, workingCreds);
+				effectiveConn = latestConnection;
+				effectiveMeta = parseJson<typeof meta>(latestConnection.metaJson, {});
 			}
 			const providerIdentity = approvedProviderIdentity(latestApproval, conn.id);
 			const credentialIdentity = connectionCredentialIdentity(conn.platform, workingCreds);
@@ -828,7 +848,10 @@ export async function publishTarget(
 			result = await provider.publish(
 				content,
 				workingCreds,
-				{ maxCharacters: meta.maxCharacters, handle: conn.handle || undefined },
+				{
+					maxCharacters: effectiveMeta.maxCharacters,
+					handle: effectiveMeta.handle || effectiveConn.handle || undefined
+				},
 				fetchImpl,
 				{
 					resume: resumeFrom ?? undefined,
@@ -977,6 +1000,78 @@ export async function publishTarget(
 		);
 		return { status: nextStatus, error: message };
 	}
+}
+
+async function assertApprovedCredentials(
+	db: AppDb,
+	target: PublishTargetRow,
+	connection: typeof connections.$inferSelect,
+	credentials: ConnectionCredentials
+) {
+	if (!target.approvalRevision) return;
+	const snapshot = await approvalSnapshot(db, target.draftId);
+	const problem = approvalSnapshotProblem(
+		snapshot,
+		[connection.id],
+		'subset',
+		target.approvalRevision
+	);
+	if (problem) throw new Error(problem);
+	if (connection.status === 'disconnected') {
+		throw new Error('The approved destination is no longer connected (identity check)');
+	}
+	const identity = approvedProviderIdentity(snapshot, connection.id);
+	if (identity && connectionCredentialIdentity(connection.platform, credentials) !== identity) {
+		throw new Error('The approved provider account changed. Review the draft before publishing');
+	}
+}
+
+export async function persistCredentialsIfCurrent(
+	db: AppDb,
+	env: AppEnv,
+	target: PublishTargetRow,
+	connection: typeof connections.$inferSelect,
+	expectedCiphertext: string,
+	credentials: ConnectionCredentials,
+	reactivate = false
+): Promise<{ connection: typeof connections.$inferSelect; credentials: ConnectionCredentials }> {
+	await assertApprovedCredentials(db, target, connection, credentials);
+	const encrypted = await encryptJson(credentials, env.APP_ENCRYPTION_KEY);
+	const saved = await db
+		.update(connections)
+		.set({
+			credentialsEncrypted: encrypted,
+			...(reactivate ? { status: 'active' } : {}),
+			updatedAt: new Date()
+		})
+		.where(
+			and(
+				eq(connections.id, connection.id),
+				eq(connections.userId, connection.userId),
+				eq(connections.credentialsEncrypted, expectedCiphertext),
+				eq(connections.metaJson, connection.metaJson),
+				eq(connections.status, connection.status)
+			)
+		)
+		.returning();
+	if (saved[0]) return { connection: saved[0], credentials };
+
+	// A reconnect won the compare-and-swap. Never write the stale refresh over
+	// it; adopt the current row only when it still matches this approval.
+	const latest = await first(
+		db.select().from(connections).where(eq(connections.id, connection.id))
+	);
+	if (!latest)
+		throw new Error('The approved destination is no longer connected (reconnect row missing)');
+	if (reactivate && latest.status === 'disconnected') {
+		throw new Error('The approved destination is no longer connected (account disconnected)');
+	}
+	const latestCredentials = await decryptJson<ConnectionCredentials>(
+		latest.credentialsEncrypted,
+		env.APP_ENCRYPTION_KEY
+	);
+	await assertApprovedCredentials(db, target, latest, latestCredentials);
+	return { connection: latest, credentials: latestCredentials };
 }
 
 function connectionCredentialIdentity(

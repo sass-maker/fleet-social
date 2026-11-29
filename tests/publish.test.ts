@@ -22,6 +22,8 @@ import {
 } from '$lib/server/publish';
 import type { AppDb } from '$lib/server/db/client';
 import { captureConsole, loggedLines } from './console-spy';
+import { approveTestTargets } from './fleet-approval';
+import { approvalSnapshot } from '$lib/server/draft-approval';
 import type { FetchLike } from '$lib/server/providers/types';
 import { approveTestTarget } from './fleet-approval';
 import { POST as reconcilePOST } from '../src/routes/api/targets/[id]/reconcile/+server';
@@ -498,6 +500,7 @@ describe('publishTarget integration', () => {
 		const t1 = newId();
 		const t2 = newId();
 		const ownDraft = await extraDraft('partial');
+		await approveTestTargets(db, ownDraft, [connBsky, connMasto]);
 		await db.insert(publishTargets).values([
 			{
 				id: t1,
@@ -518,7 +521,13 @@ describe('publishTarget integration', () => {
 				updatedAt: now
 			}
 		]);
-		const r1 = await publishTarget(db, TEST_ENV, store, t1, {
+		const [createdTargets] = await Promise.all([
+			db.select().from(publishTargets).where(eq(publishTargets.draftId, ownDraft))
+		]);
+		expect(createdTargets.map((target) => target.approvalRevision)).toEqual([null, null]);
+		const approvedSnapshot = (await approvalSnapshot(db, ownDraft))!;
+		const approvedHash = approvedSnapshot.hash;
+		const r1 = await publishTargetCore(db, TEST_ENV, store, t1, {
 			fetchImpl: mockFetch({
 				'com.atproto.server.createSession': () =>
 					Response.json({
@@ -531,7 +540,14 @@ describe('publishTarget integration', () => {
 					Response.json({ uri: 'at://did:plc:test/app.bsky.feed.post/partial', cid: 'c' })
 			})
 		});
-		const r2 = await publishTarget(db, TEST_ENV, store, t2, {
+		const afterFirst = await approvalSnapshot(db, ownDraft);
+		expect(afterFirst?.destinations).toEqual(approvedSnapshot.destinations);
+		expect(afterFirst?.destinationIdentities).toEqual(approvedSnapshot.destinationIdentities);
+		expect(afterFirst?.draft.baseBody).toBe(approvedSnapshot.draft.baseBody);
+		expect(afterFirst?.draft.title).toBe(approvedSnapshot.draft.title);
+		expect(afterFirst?.draft.projectId).toBe(approvedSnapshot.draft.projectId);
+		expect(afterFirst?.hash).toBe(approvedHash);
+		const r2 = await publishTargetCore(db, TEST_ENV, store, t2, {
 			fetchImpl: mockFetch({
 				'/api/v1/statuses': () => new Response('fail', { status: 500 })
 			})
@@ -539,7 +555,7 @@ describe('publishTarget integration', () => {
 		expect(r1.status).toBe('published');
 		// A provider 500 may follow a successful publish, so owner reconciliation
 		// is required before another attempt.
-		expect(r2.status).toBe('uncertain');
+		expect(r2, JSON.stringify(r2)).toMatchObject({ status: 'uncertain' });
 		const [failedRow] = await db.select().from(publishTargets).where(eq(publishTargets.id, t2));
 		expect(failedRow?.status).toBe('uncertain');
 		expect(failedRow?.scheduledFor).toBeNull();
@@ -1455,7 +1471,7 @@ describe('publish auth classification', () => {
 				},
 				TEST_ENV.APP_ENCRYPTION_KEY
 			),
-			metaJson: JSON.stringify({ threadsUserId: '12345678901234560', maxCharacters: 500 }),
+			metaJson: JSON.stringify({ threadsUserId: '999', maxCharacters: 500 }),
 			status: 'expired',
 			createdAt: now,
 			updatedAt: now

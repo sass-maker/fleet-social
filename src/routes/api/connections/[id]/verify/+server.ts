@@ -119,19 +119,33 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 				.where(owned);
 		} else if (conn.platform === 'threads') {
 			let checkCreds = creds;
+			let expectedCredentialCiphertext = conn.credentialsEncrypted;
 			const refresher = getProvider('threads').refreshIfNeeded;
 			if (refresher) {
 				try {
 					const refreshed = await refresher(creds);
 					if (refreshed.accessToken && refreshed.accessToken !== creds.accessToken) {
 						checkCreds = refreshed;
-						await locals.db
+						const refreshedCiphertext = await encryptJson(refreshed, locals.env.APP_ENCRYPTION_KEY);
+						const stored = await locals.db
 							.update(connections)
 							.set({
-								credentialsEncrypted: await encryptJson(refreshed, locals.env.APP_ENCRYPTION_KEY),
+								credentialsEncrypted: refreshedCiphertext,
 								updatedAt: new Date()
 							})
-							.where(owned);
+							.where(
+								and(
+									owned,
+									eq(connections.credentialsEncrypted, expectedCredentialCiphertext),
+									eq(connections.metaJson, conn.metaJson),
+									eq(connections.status, conn.status)
+								)
+							)
+							.returning({ id: connections.id });
+						if (!stored.length) {
+							return fail('Account changed while verifying — reload and try again', 409);
+						}
+						expectedCredentialCiphertext = refreshedCiphertext;
 					}
 				} catch (err) {
 					if ((err as { status?: number } | null)?.status === 401) {
@@ -160,6 +174,16 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 				...(needsCredsUsername ? { threadsUsername: resolvedUsername } : {}),
 				...(needsCredsUserId && info.userId ? { threadsUserId: info.userId } : {})
 			};
+			let metaPatch: string | undefined;
+			if (needsCredsUserId && info.userId) {
+				let meta: Record<string, unknown> = {};
+				try {
+					meta = JSON.parse(conn.metaJson ?? '{}') as Record<string, unknown>;
+				} catch {
+					// Malformed legacy metadata is repaired with the verified identity.
+				}
+				metaPatch = JSON.stringify({ ...meta, threadsUserId: info.userId });
+			}
 			await locals.db
 				.update(connections)
 				.set({
@@ -175,9 +199,17 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 								)
 							}
 						: {}),
+					...(metaPatch ? { metaJson: metaPatch } : {}),
 					updatedAt: new Date()
 				})
-				.where(owned);
+				.where(
+					and(
+						owned,
+						eq(connections.credentialsEncrypted, expectedCredentialCiphertext),
+						eq(connections.metaJson, conn.metaJson),
+						eq(connections.status, conn.status)
+					)
+				);
 		} else if (conn.platform === 'x') {
 			let checkCreds = creds;
 			const refresher = getProvider('x').refreshIfNeeded;

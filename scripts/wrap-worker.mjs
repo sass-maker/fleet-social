@@ -52,13 +52,20 @@ async function cogsendInternal(worker, env, ctx, path, body) {
 export default {
 	fetch(request, env, ctx) {
 		const pathname = new URL(request.url).pathname;
-		// Existing external tick clients send an explicit bearer with no body.
-		// Classify this call as JSON before SvelteKit's form-origin check. The
-		// application still verifies the bearer and rejects browser sessions.
-		const bodylessTick = request.body === null || request.headers.get('Content-Length') === '0';
-		if (request.method === 'POST' &&
-			(pathname === '/api/internal/tick' || pathname === '/api/internal/tick/') &&
-			bodylessTick && request.headers.get('Authorization')?.startsWith('Bearer ')) {
+		// Some machine clients make legitimate bodyless API calls. Mark only
+		// known mutation routes as JSON, and only when explicit machine auth is
+		// present without a session cookie (cookie requests retain CSRF checks).
+		const bodyless = request.body === null || request.headers.get('Content-Length') === '0';
+		const bearer = request.headers.get('Authorization')?.trim() ?? '';
+		const machineAuth = /^Bearer\\s+\\S+$/i.test(bearer) ||
+			Boolean(request.headers.get('x-api-key')?.trim()) ||
+			Boolean(request.headers.get('x-cogsend-token')?.trim()) ||
+			Boolean(request.headers.get('x-cogsend-scheduler')?.trim());
+		const knownMachineMutation =
+			(request.method === 'POST' && /^\\/api\\/internal\\/(tick|publish)\\/?$/.test(pathname)) ||
+			(request.method === 'POST' && /^\\/api\\/targets\\/[^/]+\\/(retry|reschedule)$/.test(pathname)) ||
+			(request.method === 'DELETE' && /^\\/api\\/drafts\\/[^/]+$/.test(pathname));
+		if (bodyless && knownMachineMutation && machineAuth && !request.headers.has('Cookie')) {
 			const headers = new Headers(request.headers);
 			headers.set('Content-Type', 'application/json');
 			request = new Request(request, { headers });

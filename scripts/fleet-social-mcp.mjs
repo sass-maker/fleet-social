@@ -4,16 +4,16 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 
 const entityId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
-const destinationIds = z
+const approvedDestinationIds = z
 	.array(entityId)
 	.min(1)
-	.max(10)
+	.max(50)
 	.refine((ids) => new Set(ids).size === ids.length, 'Pass each destination once');
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 const dateTime = z.iso.datetime({ offset: true });
 const approvalResult = z.object({
 	approval: z.union([
-		z.object({ revision, approvedAt: dateTime, destinationIds }),
+		z.object({ revision, approvedAt: dateTime, destinationIds: approvedDestinationIds }),
 		z.object({ revision: z.null(), approvedAt: z.null(), destinationIds: z.tuple([]) })
 	])
 });
@@ -39,8 +39,14 @@ function message(text, isError = false) {
 	return { content: [{ type: /** @type {const} */ ('text'), text }], isError };
 }
 
-/** @param {{baseUrl: string, token?: string, fetchImpl?: typeof fetch}} options */
-export function buildFleetSocialMcp({ baseUrl, token, fetchImpl = fetch }) {
+/** @param {{baseUrl: string, token?: string, accessClientId?: string, accessClientSecret?: string, fetchImpl?: typeof fetch}} options */
+export function buildFleetSocialMcp({
+	baseUrl,
+	token,
+	accessClientId,
+	accessClientSecret,
+	fetchImpl = fetch
+}) {
 	const base = new URL(baseUrl);
 	if (
 		base.protocol !== 'https:' ||
@@ -52,6 +58,9 @@ export function buildFleetSocialMcp({ baseUrl, token, fetchImpl = fetch }) {
 	}
 	if (!/^cog_[a-fA-F0-9]{64}$/.test(token ?? '')) {
 		throw new Error('Set FLEET_SOCIAL_MCP_SCHEDULE_KEY to an approved-scheduling key.');
+	}
+	if (Boolean(accessClientId) !== Boolean(accessClientSecret)) {
+		throw new Error('Configure both Cloudflare Access service-token values or neither.');
 	}
 
 	const server = new McpServer(
@@ -76,6 +85,12 @@ export function buildFleetSocialMcp({ baseUrl, token, fetchImpl = fetch }) {
 				headers: {
 					Authorization: 'Bearer ' + token,
 					Accept: 'application/json',
+					...(accessClientId && accessClientSecret
+						? {
+								'CF-Access-Client-Id': accessClientId,
+								'CF-Access-Client-Secret': accessClientSecret
+							}
+						: {}),
 					...(input ? { 'Content-Type': 'application/json' } : {})
 				},
 				...(input ? { body: JSON.stringify(input) } : {}),
@@ -136,7 +151,7 @@ export function buildFleetSocialMcp({ baseUrl, token, fetchImpl = fetch }) {
 			inputSchema: {
 				draftId: entityId,
 				approvalRevision: revision,
-				connectionIds: destinationIds,
+				connectionIds: approvedDestinationIds,
 				runAt: dateTime
 			},
 			annotations: {
@@ -147,6 +162,12 @@ export function buildFleetSocialMcp({ baseUrl, token, fetchImpl = fetch }) {
 			}
 		},
 		async ({ draftId, ...schedule }) => {
+			if (schedule.connectionIds.length > 10) {
+				return message(
+					'Approval can cover up to 50 destinations, but one schedule supports at most 10. Reduce the saved selection and approve it again before scheduling.',
+					true
+				);
+			}
 			const result = await call('/api/drafts/' + draftId + '/schedule', scheduleResult, schedule);
 			if ('isError' in result) return result;
 			const expected = new Set(schedule.connectionIds);
@@ -169,7 +190,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	try {
 		const server = buildFleetSocialMcp({
 			baseUrl: process.env.FLEET_SOCIAL_BASE_URL ?? '',
-			token: process.env.FLEET_SOCIAL_MCP_SCHEDULE_KEY
+			token: process.env.FLEET_SOCIAL_MCP_SCHEDULE_KEY,
+			accessClientId: process.env.FLEET_SOCIAL_ACCESS_CLIENT_ID,
+			accessClientSecret: process.env.FLEET_SOCIAL_ACCESS_CLIENT_SECRET
 		});
 		await server.connect(new StdioServerTransport());
 	} catch {

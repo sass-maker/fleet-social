@@ -78,9 +78,9 @@ The first request creates a draft; a repeated `(projectId, sourceRef)` returns t
 
 ## Schedule with a local MCP client
 
-In Fleet Social Settings, select **Approved scheduling only** when generating an API key. Generating a key replaces the currently active API key. Configure your client to run `node /absolute/path/to/fleet-social/scripts/fleet-social-mcp.mjs` after installing the repository's development dependencies. Set `FLEET_SOCIAL_BASE_URL` to the instance's HTTPS origin and provide the key through your client's environment as `FLEET_SOCIAL_MCP_SCHEDULE_KEY`.
+In Fleet Social Settings, select **Approved scheduling only** when generating an API key. Generating a key replaces the currently active API key. Configure your client to run `node /absolute/path/to/fleet-social/scripts/fleet-social-mcp.mjs` after installing the repository's development dependencies. Set `FLEET_SOCIAL_BASE_URL` to the instance's HTTPS origin and provide the key through your client's environment as `FLEET_SOCIAL_MCP_SCHEDULE_KEY`. If Cloudflare Access also protects that origin, configure both `FLEET_SOCIAL_ACCESS_CLIENT_ID` and `FLEET_SOCIAL_ACCESS_CLIENT_SECRET`; the MCP client sends them only to the configured HTTPS origin.
 
-The key can read the approval view and schedule the exact approved draft revision. Read the receipt with `get_draft_approval`, then call `schedule_approved_draft` with its revision, destination IDs and the intended delivery time. Approve any edits in Fleet Social before scheduling again. If a queued revision no longer matches the current approval at delivery time, Fleet Social marks that delivery failed.
+The key can read the approval view and schedule the exact approved draft revision. Read the receipt with `get_draft_approval`, then call `schedule_approved_draft` with its revision, destination IDs and the intended delivery time. One schedule supports up to 10 destinations. Approve any edits in Fleet Social before scheduling again. If a queued revision no longer matches the current approval at delivery time, Fleet Social marks that delivery failed.
 
 ## Generated media
 

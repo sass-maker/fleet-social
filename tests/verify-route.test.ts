@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { connections, users } from '$lib/server/db/schema';
 import { newId, type AppDb } from '$lib/server/db/client';
 import { TEST_ENV, createTestDb } from '$lib/server/db/test';
-import { encryptJson } from '$lib/server/crypto';
+import { decryptJson, encryptJson } from '$lib/server/crypto';
 import { POST as verifyPOST } from '../src/routes/api/connections/[id]/verify/+server';
 
 /**
@@ -144,6 +144,47 @@ describe('POST /api/connections/[id]/verify — session only, gate before write'
 
 		expect(res.status).toBe(200);
 		expect((await statusOf(conn)).status).toBe('active');
+		vi.unstubAllGlobals();
+	});
+
+	it('syncs a verified Threads account id into metadata and credentials', async () => {
+		const conn = await addConnection(ownerId, {
+			platform: 'threads',
+			handle: '@owner',
+			credentialsEncrypted: await encryptJson(
+				{
+					accessToken: 'threads-token',
+					threadsUserId: 'old-id',
+					threadsUsername: 'owner',
+					expiresAt: Date.now() - 60_000
+				},
+				TEST_ENV.APP_ENCRYPTION_KEY
+			),
+			metaJson: JSON.stringify({ threadsUserId: 'old-id', maxCharacters: 500, keep: 'value' })
+		});
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL) =>
+				String(input).includes('refresh_access_token')
+					? Response.json({ access_token: 'refreshed-token', expires_in: 5184000 })
+					: Response.json({ id: 'verified-id', username: 'owner', name: 'Owner' })
+			)
+		);
+
+		const res = await verify(conn);
+		expect(res.status).toBe(200);
+		const row = await statusOf(conn);
+		const metadata = JSON.parse(row.metaJson ?? '{}') as Record<string, unknown>;
+		expect(metadata).toMatchObject({
+			threadsUserId: 'verified-id',
+			maxCharacters: 500,
+			keep: 'value'
+		});
+		const credentials = await decryptJson<{ threadsUserId?: string }>(
+			row.credentialsEncrypted,
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		expect(credentials.threadsUserId).toBe('verified-id');
 		vi.unstubAllGlobals();
 	});
 });

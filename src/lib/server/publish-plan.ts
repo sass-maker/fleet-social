@@ -1,4 +1,17 @@
-import { and, eq, exists, gt, inArray, isNull, lte, ne, not, or, sql } from 'drizzle-orm';
+import {
+	and,
+	eq,
+	exists,
+	gt,
+	inArray,
+	isNotNull,
+	isNull,
+	lte,
+	ne,
+	not,
+	or,
+	sql
+} from 'drizzle-orm';
 import type { InferSelectModel } from 'drizzle-orm';
 import { STALE_CLAIM_MS, isFreshPublishing } from '$lib/domain/due-jobs';
 import { first, newId, type AppDb } from './db/client';
@@ -170,14 +183,20 @@ export async function ensureTargets(
 	mode: 'now' | 'schedule',
 	runAt: Date | null,
 	now: Date = new Date(),
-	approvalRevision: string | null = null
+	approvalRevision: string | null = null,
+	allowLegacyUnpinnedResume = false
 ): Promise<EnsuredTarget[]> {
 	const conflictingApproval = approvalRevision
 		? and(
-				or(
-					isNull(publishTargets.approvalRevision),
-					ne(publishTargets.approvalRevision, approvalRevision)
-				),
+				allowLegacyUnpinnedResume
+					? and(
+							isNotNull(publishTargets.approvalRevision),
+							ne(publishTargets.approvalRevision, approvalRevision)
+						)
+					: or(
+							isNull(publishTargets.approvalRevision),
+							ne(publishTargets.approvalRevision, approvalRevision)
+						),
 				or(
 					gt(publishTargets.attemptCount, 0),
 					exists(
@@ -230,6 +249,7 @@ export async function ensureTargets(
 		if (winner) await cancelSiblings(db, rows, winner.id, now);
 
 		const variant = variants.find((v) => v.platform === conn.platform);
+		const targetApprovalRevision = approvalRevision ?? winner?.approvalRevision ?? null;
 
 		if (!winner) {
 			try {
@@ -242,7 +262,7 @@ export async function ensureTargets(
 						variantId: variant?.id ?? null,
 						status: mode === 'schedule' ? 'scheduled' : 'pending',
 						scheduledFor: mode === 'schedule' ? runAt : null,
-						approvalRevision,
+						approvalRevision: targetApprovalRevision,
 						attemptCount: 0,
 						createdAt: now,
 						updatedAt: now
@@ -278,7 +298,7 @@ export async function ensureTargets(
 				status: mode === 'schedule' ? 'scheduled' : 'pending',
 				scheduledFor: mode === 'schedule' ? runAt : null,
 				errorMessage: null,
-				approvalRevision,
+				approvalRevision: targetApprovalRevision,
 				// Clear orphaned queue claims so a stale jobId cannot fire a
 				// ghost consumer. attemptCount is intentionally preserved here:
 				// silent reuse must not mint a fresh retry budget (explicit
@@ -332,17 +352,28 @@ export async function scheduleApprovedTargetsAtomically(
 		now: Date;
 		revision: string;
 		draftSelectedConnectionIds: string;
+		approvalVersion: number;
+		expectedConnections: Array<{
+			id: string;
+			userId: string;
+			platform: string;
+			status: string;
+			handle: string | null;
+			instanceUrl: string | null;
+			metaJson: string | null;
+		}>;
 	}
 ): Promise<PublishTargetRow[]> {
 	const variants = await db
 		.select()
 		.from(draftVariants)
 		.where(eq(draftVariants.draftId, input.draftId));
-	const rows = input.conns.map((conn) => {
+	const rows = input.expectedConnections.map((conn) => {
 		const variant = variants.find((item) => item.platform === conn.platform);
 		return {
 			id: newId(),
 			connectionId: conn.id,
+			userId: conn.userId,
 			platform: conn.platform,
 			variantId: variant?.id ?? null,
 			metaJson: conn.metaJson,
@@ -353,7 +384,7 @@ export async function scheduleApprovedTargetsAtomically(
 	const values = sql.join(
 		rows.map(
 			(row) =>
-				sql`(${row.id}, ${row.connectionId}, ${row.platform}, ${row.variantId}, ${row.metaJson}, ${row.handle}, ${row.instanceUrl})`
+				sql`(${row.id}, ${row.connectionId}, ${row.userId}, ${row.platform}, ${row.variantId}, ${row.metaJson}, ${row.handle}, ${row.instanceUrl})`
 		),
 		sql`, `
 	);
@@ -365,7 +396,7 @@ export async function scheduleApprovedTargetsAtomically(
 		)
 	)`;
 	const result = await db.all(sql`
-		WITH requested(id, connection_id, platform, variant_id, meta_json, handle, instance_url) AS (
+		WITH requested(id, connection_id, connection_user_id, platform, variant_id, meta_json, handle, instance_url) AS (
 			VALUES ${values}
 		)
 		INSERT INTO publish_targets (
@@ -377,6 +408,7 @@ export async function scheduleApprovedTargetsAtomically(
 		FROM requested r
 		JOIN drafts d ON d.id = ${input.draftId} AND d.user_id = ${input.userId}
 			AND d.approval_hash = ${input.revision} AND d.approved_at IS NOT NULL
+			AND d.updated_at = ${input.approvalVersion}
 			AND d.selected_connection_ids = ${input.draftSelectedConnectionIds}
 		WHERE (SELECT COUNT(*) FROM requested) = ${input.conns.length}
 			AND NOT EXISTS (
@@ -384,7 +416,8 @@ export async function scheduleApprovedTargetsAtomically(
 				LEFT JOIN connections c ON c.id = check_row.connection_id
 				LEFT JOIN publish_targets pt ON pt.draft_id = ${input.draftId}
 					AND pt.connection_id = check_row.connection_id
-				WHERE c.id IS NULL OR c.user_id != ${input.userId} OR c.platform != check_row.platform
+				WHERE c.id IS NULL OR c.user_id != ${input.userId}
+					OR c.user_id != check_row.connection_user_id OR c.platform != check_row.platform
 					OR c.status != 'active' OR c.meta_json IS NOT check_row.meta_json
 					OR c.handle IS NOT check_row.handle OR c.instance_url IS NOT check_row.instance_url
 					OR NOT ${targetReusable}

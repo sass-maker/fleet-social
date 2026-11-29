@@ -53,12 +53,11 @@ export async function approvalSnapshot(db: AppDb, draftId: string) {
 			};
 		})
 		.sort((a, b) => a.id.localeCompare(b.id));
-	const payload = JSON.stringify({
+	const commonPayload = {
 		projectId: draft.projectId,
 		title: draft.title,
 		body: draft.baseBody,
 		destinations,
-		destinationIdentities,
 		variants: variants
 			.map((variant) => ({
 				platform: variant.platform,
@@ -76,12 +75,30 @@ export async function approvalSnapshot(db: AppDb, draftId: string) {
 				segment: item.segmentIndex
 			}))
 			.sort((a, b) => a.segment - b.segment || a.order - b.order || a.key.localeCompare(b.key))
-	});
-	const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(payload));
-	const hash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join(
-		''
+	};
+	const [legacyHash, hash] = await Promise.all([
+		digest(commonPayload),
+		digest({ ...commonPayload, destinationIdentities })
+	]);
+	return {
+		draft,
+		approvalVersion: draft.updatedAt.getTime(),
+		destinations,
+		destinationIdentities,
+		destinationRows,
+		hash,
+		legacyHash,
+		variants,
+		media
+	};
+}
+
+async function digest(payload: unknown): Promise<string> {
+	const bytes = await crypto.subtle.digest(
+		'SHA-256',
+		new TextEncoder().encode(JSON.stringify(payload))
 	);
-	return { draft, destinations, destinationIdentities, hash, variants, media };
+	return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function parseConnectionMeta(raw: string | null): Record<string, string | undefined> {
@@ -94,6 +111,16 @@ function parseConnectionMeta(raw: string | null): Record<string, string | undefi
 }
 
 export function approvedRevision(
+	snapshot: Awaited<ReturnType<typeof approvalSnapshot>>
+): string | null {
+	if (!snapshot?.draft.approvedAt) return null;
+	return snapshot.draft.approvalHash === snapshot.hash ||
+		snapshot.draft.approvalHash === snapshot.legacyHash
+		? snapshot.draft.approvalHash
+		: null;
+}
+
+export function identityBoundRevision(
 	snapshot: Awaited<ReturnType<typeof approvalSnapshot>>
 ): string | null {
 	return snapshot?.draft.approvedAt && snapshot.draft.approvalHash === snapshot.hash
@@ -164,12 +191,28 @@ export async function approvalDestinationsAreActive(
 
 export async function approveDraft(db: AppDb, draftId: string, userId: string) {
 	const snapshot = await approvalSnapshot(db, draftId);
+	return approveDraftSnapshot(db, draftId, userId, snapshot);
+}
+
+export async function approveDraftSnapshot(
+	db: AppDb,
+	draftId: string,
+	userId: string,
+	snapshot: Awaited<ReturnType<typeof approvalSnapshot>>
+) {
 	if (!snapshot || snapshot.draft.userId !== userId) return null;
 	if (!(await approvalDestinationsAreActive(db, userId, snapshot.destinations))) return null;
 	const approvedAt = new Date();
-	await db
+	const updated = await db
 		.update(drafts)
 		.set({ approvalHash: snapshot.hash, approvedAt })
-		.where(and(eq(drafts.id, draftId), eq(drafts.userId, userId)));
-	return approvedAt;
+		.where(
+			and(
+				eq(drafts.id, draftId),
+				eq(drafts.userId, userId),
+				eq(drafts.updatedAt, new Date(snapshot.approvalVersion))
+			)
+		)
+		.returning({ id: drafts.id });
+	return updated.length ? approvedAt : null;
 }
