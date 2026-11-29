@@ -1,8 +1,8 @@
-import { and, eq, inArray, isNull, lte, or } from 'drizzle-orm';
+import { and, eq, exists, gt, inArray, isNull, lte, ne, not, or } from 'drizzle-orm';
 import type { InferSelectModel } from 'drizzle-orm';
 import { STALE_CLAIM_MS, isFreshPublishing } from '$lib/domain/due-jobs';
-import { newId, type AppDb } from './db/client';
-import { draftVariants, publishTargets } from './db/schema';
+import { first, newId, type AppDb } from './db/client';
+import { draftVariants, publishAttempts, publishTargets } from './db/schema';
 
 export type ConnectionRow = {
 	id: string;
@@ -172,6 +172,45 @@ export async function ensureTargets(
 	now: Date = new Date(),
 	approvalRevision: string | null = null
 ): Promise<EnsuredTarget[]> {
+	const conflictingApproval = approvalRevision
+		? and(
+				or(
+					isNull(publishTargets.approvalRevision),
+					ne(publishTargets.approvalRevision, approvalRevision)
+				),
+				or(
+					gt(publishTargets.attemptCount, 0),
+					exists(
+						db
+							.select({ id: publishAttempts.id })
+							.from(publishAttempts)
+							.where(eq(publishAttempts.publishTargetId, publishTargets.id))
+					)
+				)
+			)
+		: undefined;
+	if (conflictingApproval) {
+		const conflict = await first(
+			db
+				.select({ id: publishTargets.id })
+				.from(publishTargets)
+				.where(
+					and(
+						eq(publishTargets.draftId, draftId),
+						inArray(
+							publishTargets.connectionId,
+							conns.map((conn) => conn.id)
+						),
+						conflictingApproval
+					)
+				)
+		);
+		if (conflict)
+			throw Object.assign(
+				new Error('Review delivery attempts from the earlier approval in Fleet Social'),
+				{ status: 409 }
+			);
+	}
 	const variants = await db.select().from(draftVariants).where(eq(draftVariants.draftId, draftId));
 	// One read for the whole draft instead of one per connection: D1 counts
 	// statements, and a ten-account publish should not spend ten of its fifty
@@ -248,7 +287,12 @@ export async function ensureTargets(
 				variantId: variant?.id ?? winner.variantId,
 				updatedAt: now
 			})
-			.where(reusableWhere(winner.id, now))
+			.where(
+				and(
+					reusableWhere(winner.id, now),
+					conflictingApproval ? not(conflictingApproval) : undefined
+				)
+			)
 			.returning();
 
 		if (!updated) {

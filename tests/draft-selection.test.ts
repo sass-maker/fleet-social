@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { newId, type AppDb } from '$lib/server/db/client';
 import { approvalSnapshot, approveDraft } from '$lib/server/draft-approval';
-import { connections, drafts, publishTargets, users } from '$lib/server/db/schema';
+import { connections, drafts, publishAttempts, publishTargets, users } from '$lib/server/db/schema';
 import { createTestDb, createTestMedia, TEST_ENV } from '$lib/server/db/test';
 import { GET as draftGET, PATCH as draftPATCH } from '../src/routes/api/drafts/[id]/+server';
 import { POST as draftsPOST } from '../src/routes/api/drafts/+server';
@@ -222,6 +222,23 @@ describe('draft selected accounts', () => {
 			id: target.id,
 			status: 'scheduled',
 			approvalRevision: latest
+		});
+
+		await db.insert(publishAttempts).values({
+			id: newId(),
+			publishTargetId: target.id,
+			startedAt: runAt,
+			finishedAt: runAt,
+			responseSummary: JSON.stringify({ segmentIds: ['published-segment'], checkpoint: true })
+		});
+		expect((await schedule(latest)).status).toBe(200);
+		expect((await patchDraft(id, { baseBody: 'revised after delivery began' })).status).toBe(200);
+		expect(await approveDraft(db, id, userId)).toBeTruthy();
+		const revised = (await approvalSnapshot(db, id))!.hash;
+		const refused = await schedule(revised);
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toEqual({
+			error: 'Review delivery attempts from the earlier approval in Fleet Social'
 		});
 	});
 
