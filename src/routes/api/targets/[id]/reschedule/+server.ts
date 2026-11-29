@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, lte, or } from 'drizzle-orm';
+import { and, eq, exists, inArray, isNotNull, isNull, lte, or } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 import { STALE_CLAIM_MS } from '$lib/domain/due-jobs';
 import { first } from '$lib/server/db/client';
@@ -8,7 +8,11 @@ import { refreshDraftStatus } from '$lib/server/publish';
 import { refuseInFlightOrPublished } from '$lib/server/publish-plan';
 import { requireScope, requireUser } from '$lib/server/require';
 import { runAtError } from '$lib/domain/request-limits';
-import { approvalProblem } from '$lib/server/draft-approval';
+import {
+	approvalSnapshot,
+	approvalSnapshotProblem,
+	approvedRevision
+} from '$lib/server/draft-approval';
 
 export const POST: RequestHandler = async ({ params, request, locals }) => {
 	try {
@@ -26,11 +30,13 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 		if (target.status === 'cancelled') return fail('Cancelled — retry instead');
 		if (target.status === 'uncertain' || target.status === 'publishing')
 			return fail('Check the social account and reconcile this outcome before rescheduling', 409);
-		const reviewProblem = await approvalProblem(
-			locals.db,
-			target.draftId,
+		const review = await approvalSnapshot(locals.db, target.draftId);
+		const revision = approvedRevision(review);
+		const reviewProblem = approvalSnapshotProblem(
+			review,
 			[target.connectionId],
-			'subset'
+			'subset',
+			target.approvalRevision
 		);
 		if (reviewProblem) return fail(reviewProblem, 409);
 		const body = await request.json().catch(() => null);
@@ -55,12 +61,28 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 				errorMessage: null,
 				jobId: null,
 				attemptCount: 0,
+				approvalRevision: revision,
 				updatedAt: now
 			})
 			.where(
 				and(
 					eq(publishTargets.id, params.id),
 					isNull(publishTargets.remotePostId),
+					target.approvalRevision
+						? eq(publishTargets.approvalRevision, target.approvalRevision)
+						: isNull(publishTargets.approvalRevision),
+					exists(
+						locals.db
+							.select({ id: drafts.id })
+							.from(drafts)
+							.where(
+								and(
+									eq(drafts.id, target.draftId),
+									eq(drafts.approvalHash, revision as string),
+									isNotNull(drafts.approvedAt)
+								)
+							)
+					),
 					or(
 						inArray(publishTargets.status, ['pending', 'scheduled', 'failed']),
 						and(eq(publishTargets.status, 'publishing'), lte(publishTargets.updatedAt, staleBefore))

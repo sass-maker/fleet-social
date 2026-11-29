@@ -1,4 +1,4 @@
-import { and, eq, exists, gt, inArray, isNull, lte, ne, not, or } from 'drizzle-orm';
+import { and, eq, exists, gt, inArray, isNull, lte, ne, not, or, sql } from 'drizzle-orm';
 import type { InferSelectModel } from 'drizzle-orm';
 import { STALE_CLAIM_MS, isFreshPublishing } from '$lib/domain/due-jobs';
 import { first, newId, type AppDb } from './db/client';
@@ -315,4 +315,114 @@ export async function ensureTargets(
 	}
 
 	return out;
+}
+
+/**
+ * Strict MCP scheduling is one SQLite statement: every approved destination
+ * must still be the same active provider identity and every target must be
+ * fresh or safely reusable before any target row is written.
+ */
+export async function scheduleApprovedTargetsAtomically(
+	db: AppDb,
+	input: {
+		draftId: string;
+		userId: string;
+		conns: Array<ConnectionRow & { metaJson: string | null; instanceUrl: string | null }>;
+		runAt: Date;
+		now: Date;
+		revision: string;
+		draftSelectedConnectionIds: string;
+	}
+): Promise<PublishTargetRow[]> {
+	const variants = await db
+		.select()
+		.from(draftVariants)
+		.where(eq(draftVariants.draftId, input.draftId));
+	const rows = input.conns.map((conn) => {
+		const variant = variants.find((item) => item.platform === conn.platform);
+		return {
+			id: newId(),
+			connectionId: conn.id,
+			platform: conn.platform,
+			variantId: variant?.id ?? null,
+			metaJson: conn.metaJson,
+			handle: conn.handle,
+			instanceUrl: conn.instanceUrl
+		};
+	});
+	const values = sql.join(
+		rows.map(
+			(row) =>
+				sql`(${row.id}, ${row.connectionId}, ${row.platform}, ${row.variantId}, ${row.metaJson}, ${row.handle}, ${row.instanceUrl})`
+		),
+		sql`, `
+	);
+	const targetReusable = sql`(
+		pt.id IS NULL OR (
+			pt.remote_post_id IS NULL AND pt.attempt_count = 0 AND pt.job_id IS NULL
+			AND pt.status IN ('pending', 'scheduled', 'failed', 'cancelled')
+			AND NOT EXISTS (SELECT 1 FROM publish_attempts pa WHERE pa.publish_target_id = pt.id)
+		)
+	)`;
+	const result = await db.all(sql`
+		WITH requested(id, connection_id, platform, variant_id, meta_json, handle, instance_url) AS (
+			VALUES ${values}
+		)
+		INSERT INTO publish_targets (
+			id, draft_id, connection_id, variant_id, status, scheduled_for,
+			approval_revision, attempt_count, created_at, updated_at
+		)
+		SELECT r.id, ${input.draftId}, r.connection_id, r.variant_id, 'scheduled',
+			${input.runAt.getTime()}, ${input.revision}, 0, ${input.now.getTime()}, ${input.now.getTime()}
+		FROM requested r
+		JOIN drafts d ON d.id = ${input.draftId} AND d.user_id = ${input.userId}
+			AND d.approval_hash = ${input.revision} AND d.approved_at IS NOT NULL
+			AND d.selected_connection_ids = ${input.draftSelectedConnectionIds}
+		WHERE (SELECT COUNT(*) FROM requested) = ${input.conns.length}
+			AND NOT EXISTS (
+				SELECT 1 FROM requested check_row
+				LEFT JOIN connections c ON c.id = check_row.connection_id
+				LEFT JOIN publish_targets pt ON pt.draft_id = ${input.draftId}
+					AND pt.connection_id = check_row.connection_id
+				WHERE c.id IS NULL OR c.user_id != ${input.userId} OR c.platform != check_row.platform
+					OR c.status != 'active' OR c.meta_json IS NOT check_row.meta_json
+					OR c.handle IS NOT check_row.handle OR c.instance_url IS NOT check_row.instance_url
+					OR NOT ${targetReusable}
+			)
+		ON CONFLICT(draft_id, connection_id) DO UPDATE SET
+			variant_id = excluded.variant_id,
+			status = 'scheduled',
+			scheduled_for = excluded.scheduled_for,
+			approval_revision = excluded.approval_revision,
+			error_message = NULL,
+			job_id = NULL,
+			updated_at = excluded.updated_at
+		WHERE publish_targets.remote_post_id IS NULL AND publish_targets.attempt_count = 0
+			AND publish_targets.job_id IS NULL
+			AND publish_targets.status IN ('pending', 'scheduled', 'failed', 'cancelled')
+			AND NOT EXISTS (
+				SELECT 1 FROM publish_attempts pa WHERE pa.publish_target_id = publish_targets.id
+			)
+		RETURNING *
+	`);
+	if (result.length !== input.conns.length) {
+		throw Object.assign(
+			new Error(
+				'A destination changed or has an existing delivery. Review destinations before scheduling'
+			),
+			{ status: 409 }
+		);
+	}
+	return db
+		.select()
+		.from(publishTargets)
+		.where(
+			and(
+				eq(publishTargets.draftId, input.draftId),
+				inArray(
+					publishTargets.connectionId,
+					input.conns.map((connection) => connection.id)
+				)
+			)
+		);
 }

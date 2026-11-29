@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, lte, or } from 'drizzle-orm';
+import { and, eq, exists, inArray, isNotNull, isNull, lte, or } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 import { STALE_CLAIM_MS } from '$lib/domain/due-jobs';
 import {
@@ -12,7 +12,11 @@ import { fail, handleError, ok } from '$lib/server/http';
 import { PUBLISH_RESERVE_CALLS, publishTarget, refreshDraftStatus } from '$lib/server/publish';
 import { refuseInFlightOrPublished } from '$lib/server/publish-plan';
 import { requireScope, requireUser } from '$lib/server/require';
-import { approvalProblem } from '$lib/server/draft-approval';
+import {
+	approvalSnapshot,
+	approvalSnapshotProblem,
+	approvedRevision
+} from '$lib/server/draft-approval';
 
 type BulkOp = 'cancel' | 'retry' | 'reschedule';
 
@@ -103,12 +107,15 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 				});
 				continue;
 			}
+			let approvalRevision: string | null = null;
 			if (op !== 'cancel') {
-				const reviewProblem = await approvalProblem(
-					locals.db,
-					target.draftId,
+				const review = await approvalSnapshot(locals.db, target.draftId);
+				approvalRevision = approvedRevision(review);
+				const reviewProblem = approvalSnapshotProblem(
+					review,
 					[target.connectionId],
-					'subset'
+					'subset',
+					target.approvalRevision
 				);
 				if (reviewProblem) {
 					results.push({ id, ok: false, error: reviewProblem });
@@ -184,12 +191,28 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 						errorMessage: null,
 						jobId: null,
 						attemptCount: 0,
+						approvalRevision,
 						updatedAt: now
 					})
 					.where(
 						and(
 							eq(publishTargets.id, id),
 							isNull(publishTargets.remotePostId),
+							target.approvalRevision
+								? eq(publishTargets.approvalRevision, target.approvalRevision)
+								: isNull(publishTargets.approvalRevision),
+							exists(
+								locals.db
+									.select({ id: drafts.id })
+									.from(drafts)
+									.where(
+										and(
+											eq(drafts.id, target.draftId),
+											eq(drafts.approvalHash, approvalRevision as string),
+											isNotNull(drafts.approvedAt)
+										)
+									)
+							),
 							or(
 								inArray(publishTargets.status, ['pending', 'scheduled', 'failed']),
 								and(
@@ -242,12 +265,28 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 						errorMessage: null,
 						jobId: null,
 						attemptCount: 0,
+						approvalRevision,
 						updatedAt: now
 					})
 					.where(
 						and(
 							eq(publishTargets.id, id),
 							isNull(publishTargets.remotePostId),
+							target.approvalRevision
+								? eq(publishTargets.approvalRevision, target.approvalRevision)
+								: isNull(publishTargets.approvalRevision),
+							exists(
+								locals.db
+									.select({ id: drafts.id })
+									.from(drafts)
+									.where(
+										and(
+											eq(drafts.id, target.draftId),
+											eq(drafts.approvalHash, approvalRevision as string),
+											isNotNull(drafts.approvedAt)
+										)
+									)
+							),
 							or(
 								inArray(publishTargets.status, ['pending', 'scheduled', 'failed', 'cancelled']),
 								and(

@@ -23,15 +23,42 @@ export async function approvalSnapshot(db: AppDb, draftId: string) {
 	if (!draft || !isFleetProjectId(draft.projectId)) return null;
 	const destinations = selectedIds(draft.selectedConnectionIds);
 	if (!destinations.length) return null;
-	const [variants, media] = await Promise.all([
+	const [variants, media, destinationRows] = await Promise.all([
 		db.select().from(draftVariants).where(eq(draftVariants.draftId, draftId)),
-		db.select().from(draftMedia).where(eq(draftMedia.draftId, draftId))
+		db.select().from(draftMedia).where(eq(draftMedia.draftId, draftId)),
+		db.select().from(connections).where(inArray(connections.id, destinations))
 	]);
+	const destinationIdentities = destinationRows
+		.map((connection) => {
+			const meta = parseConnectionMeta(connection.metaJson);
+			const providerId =
+				meta.instagramUserId ??
+				meta.threadsUserId ??
+				meta.youtubeChannelId ??
+				meta.personUrn ??
+				meta.xUserId ??
+				meta.did ??
+				meta.mastodonAccountId;
+			return {
+				id: connection.id,
+				platform: connection.platform,
+				identity: providerId
+					? { providerId }
+					: {
+							// Existing rows without a provider id retain the identity
+							// boundary available when the approval was made.
+							instanceUrl: connection.instanceUrl,
+							handle: connection.handle
+						}
+			};
+		})
+		.sort((a, b) => a.id.localeCompare(b.id));
 	const payload = JSON.stringify({
 		projectId: draft.projectId,
 		title: draft.title,
 		body: draft.baseBody,
 		destinations,
+		destinationIdentities,
 		variants: variants
 			.map((variant) => ({
 				platform: variant.platform,
@@ -54,7 +81,16 @@ export async function approvalSnapshot(db: AppDb, draftId: string) {
 	const hash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join(
 		''
 	);
-	return { draft, destinations, hash, variants, media };
+	return { draft, destinations, destinationIdentities, hash, variants, media };
+}
+
+function parseConnectionMeta(raw: string | null): Record<string, string | undefined> {
+	try {
+		const value: unknown = JSON.parse(raw ?? '{}');
+		return value && typeof value === 'object' ? (value as Record<string, string | undefined>) : {};
+	} catch {
+		return {};
+	}
 }
 
 export function approvedRevision(
@@ -96,6 +132,16 @@ export function approvalSnapshotProblem(
 		return 'Destinations changed since approval';
 	}
 	return null;
+}
+
+export function approvedProviderIdentity(
+	snapshot: Awaited<ReturnType<typeof approvalSnapshot>>,
+	connectionId: string
+): string | null {
+	const identity = snapshot?.destinationIdentities.find(
+		(item) => item.id === connectionId
+	)?.identity;
+	return (identity && 'providerId' in identity ? identity.providerId : null) ?? null;
 }
 
 export async function approvalDestinationsAreActive(

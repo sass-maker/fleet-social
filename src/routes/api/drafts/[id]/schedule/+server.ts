@@ -4,7 +4,11 @@ import { first } from '$lib/server/db/client';
 import { approvalProblem } from '$lib/server/draft-approval';
 import { connections, drafts } from '$lib/server/db/schema';
 import { fail, handleError, ok } from '$lib/server/http';
-import { classifyConnections, ensureTargets } from '$lib/server/publish-plan';
+import {
+	classifyConnections,
+	ensureTargets,
+	scheduleApprovedTargetsAtomically
+} from '$lib/server/publish-plan';
 import { refreshDraftStatus } from '$lib/server/publish';
 import { requireAnyScope, requireUser } from '$lib/server/require';
 import {
@@ -17,6 +21,9 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 	try {
 		const user = requireUser(locals.user);
 		requireAnyScope(locals, ['write', 'schedule']);
+		const scheduleOnly = Boolean(
+			locals.apiKeyScopes?.includes('schedule') && !locals.apiKeyScopes.includes('write')
+		);
 		const draft = await first(
 			locals.db
 				.select()
@@ -71,43 +78,36 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 		if (conns.length !== connectionIds.length)
 			return fail('One or more connections not found', 400);
 
-		const classified = await classifyConnections(locals.db, params.id, conns, now);
+		const classified = scheduleOnly
+			? []
+			: await classifyConnections(locals.db, params.id, conns, now);
 		const alreadyPublished = classified
 			.filter((item) => item.kind === 'published')
 			.map((item) => item.connectionId);
 		const inFlight = classified
 			.filter((item) => item.kind === 'inFlight')
 			.map((item) => item.connectionId);
-		if (alreadyPublished.length || inFlight.length) {
+		if (!scheduleOnly && (alreadyPublished.length || inFlight.length)) {
 			const error = inFlight.length ? 'Already publishing' : 'Already published';
 			return fail(error, 409, { alreadyPublished, inFlight });
 		}
 
-		const ensured = await ensureTargets(
-			locals.db,
-			params.id,
-			conns,
-			'schedule',
-			runAt,
-			now,
-			revision
-		);
-		const blocked = ensured.filter((item) => item.alreadyPublished || item.inFlight);
-		if (blocked.length) {
-			return fail(
-				blocked.some((item) => item.inFlight) ? 'Already publishing' : 'Already published',
-				409,
-				{
-					alreadyPublished: blocked
-						.filter((item) => item.alreadyPublished)
-						.map((item) => item.target.connectionId),
-					inFlight: blocked.filter((item) => item.inFlight).map((item) => item.target.connectionId)
-				}
-			);
-		}
+		const targets = scheduleOnly
+			? await scheduleApprovedTargetsAtomically(locals.db, {
+					draftId: params.id,
+					userId: user.id,
+					conns,
+					runAt,
+					now,
+					revision: revision as string,
+					draftSelectedConnectionIds: draft.selectedConnectionIds ?? ''
+				})
+			: (await ensureTargets(locals.db, params.id, conns, 'schedule', runAt, now, revision)).map(
+					(item) => item.target
+				);
 
 		await refreshDraftStatus(locals.db, params.id);
-		return ok({ targets: ensured.map((item) => item.target), scheduledFor: runAt.toISOString() });
+		return ok({ targets, scheduledFor: runAt.toISOString() });
 	} catch (err) {
 		return handleError(err);
 	}

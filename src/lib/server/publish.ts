@@ -43,7 +43,11 @@ import {
 } from './providers';
 import { providerFetch } from './providers/timed-fetch';
 import { countingFetch, type SubrequestBudget } from './budget';
-import { approvalSnapshot, approvalSnapshotProblem } from './draft-approval';
+import {
+	approvalSnapshot,
+	approvalSnapshotProblem,
+	approvedProviderIdentity
+} from './draft-approval';
 import { hasCurrentYouTubeConsent } from './youtube-consent';
 
 /** Scheduler stops auto-retrying a target after this many claims; manual retry stays available. */
@@ -746,6 +750,39 @@ export async function publishTarget(
 			}
 		}
 
+		if (target.approvalRevision) {
+			// Refresh and alignment are network calls. A reconnect can replace the
+			// row behind this target while either is in flight, so re-read both the
+			// approval and connection immediately before handing credentials to a
+			// publishing provider.
+			const [latestConnection, latestApproval] = await Promise.all([
+				first(db.select().from(connections).where(eq(connections.id, conn.id))),
+				approvalSnapshot(db, target.draftId)
+			]);
+			const latestProblem = approvalSnapshotProblem(
+				latestApproval,
+				[conn.id],
+				'subset',
+				target.approvalRevision
+			);
+			if (latestProblem) throw new Error(latestProblem);
+			if (
+				!latestConnection ||
+				latestConnection.userId !== conn.userId ||
+				latestConnection.platform !== conn.platform ||
+				latestConnection.status !== 'active'
+			) {
+				throw new Error('The approved destination is no longer connected');
+			}
+			const providerIdentity = approvedProviderIdentity(latestApproval, conn.id);
+			const credentialIdentity = connectionCredentialIdentity(conn.platform, workingCreds);
+			if (providerIdentity && credentialIdentity !== providerIdentity) {
+				throw new Error(
+					'The approved provider account changed. Review the draft before publishing'
+				);
+			}
+		}
+
 		const resumeFrom = await lastPartialResume(db, targetId);
 		const videoDraft =
 			conn.platform === 'youtube' || conn.platform === 'instagram'
@@ -940,6 +977,29 @@ export async function publishTarget(
 		);
 		return { status: nextStatus, error: message };
 	}
+}
+
+function connectionCredentialIdentity(
+	platform: string,
+	creds: ConnectionCredentials
+): string | null {
+	const value =
+		platform === 'instagram'
+			? creds.instagramUserId
+			: platform === 'threads'
+				? creds.threadsUserId
+				: platform === 'youtube'
+					? creds.youtubeChannelId
+					: platform === 'linkedin'
+						? creds.personUrn
+						: platform === 'x'
+							? creds.xUserId
+							: platform === 'bluesky'
+								? creds.did
+								: platform === 'mastodon'
+									? creds.mastodonAccountId
+									: undefined;
+	return typeof value === 'string' && value ? value : null;
 }
 
 /**

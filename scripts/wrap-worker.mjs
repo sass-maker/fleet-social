@@ -55,10 +55,10 @@ export default {
 		// Existing external tick clients send an explicit bearer with no body.
 		// Classify this call as JSON before SvelteKit's form-origin check. The
 		// application still verifies the bearer and rejects browser sessions.
+		const bodylessTick = request.body === null || request.headers.get('Content-Length') === '0';
 		if (request.method === 'POST' &&
 			(pathname === '/api/internal/tick' || pathname === '/api/internal/tick/') &&
-			request.body === null && !request.headers.has('Content-Type') &&
-			request.headers.get('Authorization')?.startsWith('Bearer ')) {
+			bodylessTick && request.headers.get('Authorization')?.startsWith('Bearer ')) {
 			const headers = new Headers(request.headers);
 			headers.set('Content-Type', 'application/json');
 			request = new Request(request, { headers });

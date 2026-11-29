@@ -5,6 +5,7 @@ import { newId, type AppDb } from '$lib/server/db/client';
 import { createTestDb } from '$lib/server/db/test';
 import { POST as bulkPOST } from '../src/routes/api/targets/bulk/+server';
 import { approveTestTargets } from './fleet-approval';
+import { approvalSnapshot } from '$lib/server/draft-approval';
 
 describe('POST /api/targets/bulk', () => {
 	let db: AppDb;
@@ -151,6 +152,58 @@ describe('POST /api/targets/bulk', () => {
 			runAt: new Date(Date.now() + 400 * 24 * 60 * 60_000).toISOString()
 		});
 		expect(far.status).toBe(400);
+	});
+
+	it('does not acknowledge retry or reschedule for a stale recorded approval', async () => {
+		const now = new Date();
+		const staleDraftId = newId();
+		await db.insert(drafts).values({
+			id: staleDraftId,
+			userId,
+			projectId: 'codevetter',
+			selectedConnectionIds: JSON.stringify([connA]),
+			baseBody: 'old approved copy',
+			status: 'scheduled',
+			createdAt: now,
+			updatedAt: now
+		});
+		await approveTestTargets(db, staleDraftId, [connA]);
+		const originalRevision = (await approvalSnapshot(db, staleDraftId))!.hash;
+		const staleTargetId = newId();
+		await db.insert(publishTargets).values({
+			id: staleTargetId,
+			draftId: staleDraftId,
+			connectionId: connA,
+			status: 'failed',
+			approvalRevision: originalRevision,
+			createdAt: now,
+			updatedAt: now
+		});
+		await db
+			.update(drafts)
+			.set({ baseBody: 'new approved copy' })
+			.where(eq(drafts.id, staleDraftId));
+		await approveTestTargets(db, staleDraftId, [connA]);
+
+		const retry = await call(userId, { op: 'retry', ids: [staleTargetId] });
+		const retryBody = (await retry.json()) as { results: { ok: boolean; error?: string }[] };
+		expect(retryBody.results[0]).toMatchObject({ ok: false });
+		expect(retryBody.results[0].error).toMatch(/approval changed/i);
+		const reschedule = await call(userId, {
+			op: 'reschedule',
+			ids: [staleTargetId],
+			runAt: new Date(Date.now() + 60_000).toISOString()
+		});
+		const rescheduleBody = (await reschedule.json()) as {
+			results: { ok: boolean; error?: string }[];
+		};
+		expect(rescheduleBody.results[0]).toMatchObject({ ok: false });
+		expect(rescheduleBody.results[0].error).toMatch(/approval changed/i);
+		const [unchanged] = await db
+			.select()
+			.from(publishTargets)
+			.where(eq(publishTargets.id, staleTargetId));
+		expect(unchanged).toMatchObject({ status: 'failed', approvalRevision: originalRevision });
 	});
 
 	it('reschedules every id in one request', async () => {

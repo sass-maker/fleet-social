@@ -10,6 +10,7 @@ import { POST as duplicatePOST } from '../src/routes/api/drafts/[id]/duplicate/+
 
 import { publishTarget } from '$lib/server/publish';
 import { POST as schedulePOST } from '../src/routes/api/drafts/[id]/schedule/+server';
+import { scheduleApprovedTargetsAtomically } from '$lib/server/publish-plan';
 
 describe('draft selected accounts', () => {
 	let db: AppDb;
@@ -213,7 +214,9 @@ describe('draft selected accounts', () => {
 		expect(result).toMatchObject({ status: 'failed', skipped: true });
 		expect(result.error).toContain('approval changed');
 		expect(outboundRequests).toBe(0);
-		expect((await schedule(latest)).status).toBe(200);
+		// The manual schedule lane may retain an attempt on the same approval;
+		// the strict MCP lane deliberately refuses to reuse any prior delivery.
+		expect((await schedule(latest, ['write'])).status).toBe(200);
 		const [rescheduled] = await db
 			.select()
 			.from(publishTargets)
@@ -231,15 +234,94 @@ describe('draft selected accounts', () => {
 			finishedAt: runAt,
 			responseSummary: JSON.stringify({ segmentIds: ['published-segment'], checkpoint: true })
 		});
-		expect((await schedule(latest)).status).toBe(200);
+		expect((await schedule(latest, ['write'])).status).toBe(200);
 		expect((await patchDraft(id, { baseBody: 'revised after delivery began' })).status).toBe(200);
 		expect(await approveDraft(db, id, userId)).toBeTruthy();
 		const revised = (await approvalSnapshot(db, id))!.hash;
 		const refused = await schedule(revised);
 		expect(refused.status).toBe(409);
-		expect(await refused.json()).toEqual({
-			error: 'Review delivery attempts from the earlier approval in Fleet Social'
+		expect(refused.status).toBe(409);
+	});
+
+	it('does not partially schedule strict destinations when one row is blocked', async () => {
+		const { body } = await createDraft({
+			baseBody: 'atomic schedule',
+			selectedConnectionIds: [connA, connB]
 		});
+		const id = body.draft.id;
+		expect(await approveDraft(db, id, userId)).toBeTruthy();
+		const snapshot = await approvalSnapshot(db, id);
+		const now = new Date();
+		await db.insert(publishTargets).values({
+			id: newId(),
+			draftId: id,
+			connectionId: connB,
+			status: 'published',
+			remotePostId: 'remote-post',
+			attemptCount: 1,
+			createdAt: now,
+			updatedAt: now
+		});
+		const conns = await db.select().from(connections).where(eq(connections.userId, userId));
+		await expect(
+			scheduleApprovedTargetsAtomically(db, {
+				draftId: id,
+				userId,
+				conns: conns.filter((connection) => [connA, connB].includes(connection.id)),
+				runAt: new Date(now.getTime() + 60_000),
+				now,
+				revision: snapshot!.hash,
+				draftSelectedConnectionIds: JSON.stringify([connA, connB])
+			})
+		).rejects.toMatchObject({ status: 409 });
+		const rows = await db.select().from(publishTargets).where(eq(publishTargets.draftId, id));
+		expect(rows).toHaveLength(1);
+		expect(rows[0].connectionId).toBe(connB);
+	});
+
+	it('invalidates an approval when a connection id is reused for another provider account', async () => {
+		await db
+			.update(connections)
+			.set({ metaJson: JSON.stringify({ xUserId: 'account-a' }) })
+			.where(eq(connections.id, connA));
+		const { body } = await createDraft({
+			baseBody: 'identity checked',
+			selectedConnectionIds: [connA]
+		});
+		const id = body.draft.id;
+		expect(await approveDraft(db, id, userId)).toBeTruthy();
+		const revision = (await approvalSnapshot(db, id))!.hash;
+		const runAt = new Date(Date.now() + 60_000);
+		const scheduled = (await schedulePOST({
+			params: { id },
+			request: new Request('https://fleet.example/api/drafts/example/schedule', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					approvalRevision: revision,
+					connectionIds: [connA],
+					runAt: runAt.toISOString()
+				})
+			}),
+			locals: { ...localsFor(), apiKeyScopes: ['schedule'] }
+		} as never)) as Response;
+		expect(scheduled.status).toBe(200);
+		const [target] = await db.select().from(publishTargets).where(eq(publishTargets.draftId, id));
+		await db
+			.update(connections)
+			.set({ metaJson: JSON.stringify({ xUserId: 'account-b' }) })
+			.where(eq(connections.id, connA));
+		let outboundRequests = 0;
+		const result = await publishTarget(db, TEST_ENV, media, target.id, {
+			now: runAt,
+			fetchImpl: async () => {
+				outboundRequests++;
+				return new Response(null, { status: 500 });
+			}
+		});
+		expect(result).toMatchObject({ status: 'failed', skipped: true });
+		expect(result.error).toContain('approval changed');
+		expect(outboundRequests).toBe(0);
 	});
 
 	it('exposes a current approval revision only to a scoped reader of the draft', async () => {

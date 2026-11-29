@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, request, test, type Page } from '@playwright/test';
 import {
 	E2E_ACCOUNT,
 	E2E_D1_FLAGS,
@@ -362,14 +362,21 @@ test('scheduled publishing card explains the tick and mints a token', async () =
 	expect(JSON.stringify(status)).not.toContain(token);
 
 	// Existing pingers send only a bearer, with no body or Origin header.
-	const tick = await page.request.post('/api/internal/tick', {
+	// `page.request` shares the interactive browser's session cookie. An
+	// external pinger has no cookie, so use a clean API request context to
+	// prove the documented bearer-only, bodyless transport.
+	const external = await request.newContext({ baseURL: new URL(page.url()).origin });
+	const tick = await external.post('/api/internal/tick', {
 		headers: { Authorization: `Bearer ${token}` }
 	});
-	expect(tick.ok(), `External tick returned HTTP ${tick.status()}`).toBe(true);
-	const invalidTick = await page.request.post('/api/internal/tick', {
+	expect(tick.ok(), `External tick returned HTTP ${tick.status()}: ${await tick.text()}`).toBe(
+		true
+	);
+	const invalidTick = await external.post('/api/internal/tick', {
 		headers: { Authorization: 'Bearer invalid' }
 	});
 	expect(invalidTick.status()).toBe(401);
+	await external.dispose();
 
 	await page.getByRole('button', { name: 'I have saved it' }).click();
 	await expect(revealed).toBeHidden();
