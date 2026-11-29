@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { newId, type AppDb } from '$lib/server/db/client';
+import { approveDraft } from '$lib/server/draft-approval';
 import { connections, drafts, users } from '$lib/server/db/schema';
 import { createTestDb, createTestMedia, TEST_ENV } from '$lib/server/db/test';
 import { GET as draftGET, PATCH as draftPATCH } from '../src/routes/api/drafts/[id]/+server';
@@ -162,11 +163,44 @@ describe('draft selected accounts', () => {
 		expect(row?.selectedConnectionIds).toBe(JSON.stringify([connA]));
 	});
 
+	it('exposes a current approval revision only to a scoped reader of the draft', async () => {
+		const { body } = await createDraft({ baseBody: 'review me', selectedConnectionIds: [connA] });
+		const id = body.draft.id;
+		const readApproval = (scopes: string[], owner = userId) => {
+			const locals = localsFor();
+			return draftGET({
+				params: { id },
+				url: new URL('https://fleet.example/api/drafts/example?include=approval'),
+				locals: { ...locals, user: { ...locals.user, id: owner }, apiKeyScopes: scopes }
+			} as never) as Promise<Response>;
+		};
+
+		const before = await readApproval(['read']);
+		expect((await before.json()).approval).toEqual({
+			revision: null,
+			approvedAt: null,
+			destinationIds: []
+		});
+		await approveDraft(db, id, userId);
+		const approved = await readApproval(['read']);
+		const { approval } = await approved.json();
+		expect(approval.revision).toMatch(/^[a-f0-9]{64}$/);
+		expect(approval.approvedAt).toBeTruthy();
+		expect(approval.destinationIds).toEqual([connA]);
+		expect((await readApproval(['intake'])).status).toBe(403);
+		expect((await readApproval(['read'], 'another-owner')).status).toBe(404);
+
+		await patchDraft(id, { baseBody: 'changed after review' });
+		const edited = await readApproval(['read']);
+		expect((await edited.json()).approval.revision).toBeNull();
+	});
+
 	it('exposes the selection on GET and copies it on duplicate', async () => {
 		const { body } = await createDraft({ baseBody: 'clone me', selectedConnectionIds: [connA] });
 		const id = body.draft.id;
 		const getRes = (await draftGET({
 			params: { id },
+			url: new URL('https://fleet.example/api/drafts/example'),
 			locals: localsFor()
 		} as never)) as Response;
 		const getBody = (await getRes.json()) as { draft: { selectedConnectionIds: unknown } };

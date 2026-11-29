@@ -3,6 +3,7 @@ import type { RequestHandler } from './$types';
 import { isFleetProjectId } from '$lib/domain/fleet-projects';
 import { parseDraftBody, parseDraftTitle } from '$lib/domain/validation/draft-fields';
 import { first } from '$lib/server/db/client';
+import { approvalSnapshot, approvedRevision } from '$lib/server/draft-approval';
 import { draftMedia, drafts, publishTargets } from '$lib/server/db/schema';
 import { loadOwnedDraft } from '$lib/server/draft-record';
 import { deleteMediaObjects } from '$lib/server/media';
@@ -11,12 +12,27 @@ import { draftHasInFlightPublish } from '$lib/server/publish-plan';
 import { requireScope, requireUser } from '$lib/server/require';
 import { normalizeSelectedConnectionIds } from '$lib/domain/request-limits';
 
-export const GET: RequestHandler = async ({ params, locals }) => {
+export const GET: RequestHandler = async ({ params, locals, url }) => {
 	try {
 		const user = requireUser(locals.user);
 		requireScope(locals, 'read');
 		const draft = await loadOwnedDraft(locals.db, params.id, user.id);
 		if (!draft) return fail('Not found', 404);
+		if (url.searchParams.get('include') === 'approval') {
+			const snapshot = await approvalSnapshot(locals.db, params.id);
+			const revision = approvedRevision(snapshot);
+			return ok({
+				draft,
+				approval:
+					snapshot && revision
+						? {
+								revision,
+								approvedAt: snapshot.draft.approvedAt,
+								destinationIds: snapshot.destinations
+							}
+						: { revision: null, approvedAt: null, destinationIds: [] }
+			});
+		}
 		return ok({ draft });
 	} catch (err) {
 		return handleError(err);

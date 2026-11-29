@@ -57,6 +57,14 @@ export async function approvalSnapshot(db: AppDb, draftId: string) {
 	return { draft, destinations, hash };
 }
 
+export function approvedRevision(
+	snapshot: Awaited<ReturnType<typeof approvalSnapshot>>
+): string | null {
+	return snapshot?.draft.approvedAt && snapshot.draft.approvalHash === snapshot.hash
+		? snapshot.hash
+		: null;
+}
+
 export async function approvalProblem(
 	db: AppDb,
 	draftId: string,
@@ -65,7 +73,7 @@ export async function approvalProblem(
 ): Promise<string | null> {
 	const snapshot = await approvalSnapshot(db, draftId);
 	if (!snapshot) return 'Choose a Fleet project and at least one destination before approval';
-	if (!snapshot.draft.approvedAt || snapshot.draft.approvalHash !== snapshot.hash) {
+	if (!approvedRevision(snapshot)) {
 		return 'Review and approve this saved draft before publishing';
 	}
 	const requested = [...new Set(connectionIds)].sort();
