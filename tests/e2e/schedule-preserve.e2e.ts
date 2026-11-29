@@ -55,9 +55,11 @@ async function seedScheduledDraft(page: Page, body: string, scheduledFor: string
 			`INSERT INTO drafts (id, user_id, title, base_body, project_id, selected_connection_ids, status, created_at, updated_at) VALUES ('${draftId}', '${userId}', NULL, '${body}', 'fleet-social', json_array('${connId}'), '${scheduledFor === null ? 'draft' : 'scheduled'}', ${now}, ${now}); ` +
 			`INSERT INTO publish_targets (id, draft_id, connection_id, status, scheduled_for, attempt_count, created_at, updated_at) VALUES ('${randomUUID()}', '${draftId}', '${connId}', '${status}', ${when}, 0, ${now}, ${now})`
 	);
-	const approval = await page.request.post(`/api/drafts/${draftId}/approval`);
-	expect(approval.ok()).toBe(true);
 	seeded.push({ draftId, connId });
+	const approval = await page.request.post(`/api/drafts/${draftId}/approval`, {
+		headers: { Origin: new URL(page.url()).origin }
+	});
+	expect(approval.ok(), `Approval returned HTTP ${approval.status()}`).toBe(true);
 	return { draftId, connId };
 }
 
