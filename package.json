@@ -54,11 +54,13 @@
 		"media:push": "node scripts/push-media.mjs",
 		"generation:claim": "node scripts/claim-generation.mjs",
 		"prebuild": "node scripts/generate-public-documents.mjs",
-		"pretest": "node scripts/generate-public-documents.mjs --check"
+		"pretest": "node scripts/generate-public-documents.mjs --check",
+		"mcp": "node scripts/fleet-social-mcp.mjs"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
 		"@libsql/client": "^0.18.0",
+		"@modelcontextprotocol/sdk": "1.32.2",
 		"@playwright/test": "^1.63.0",
 		"@sveltejs/adapter-cloudflare": "^7.2.8",
 		"@sveltejs/kit": "^2.70.3",

@@ -43,7 +43,7 @@ import {
 } from './providers';
 import { providerFetch } from './providers/timed-fetch';
 import { countingFetch, type SubrequestBudget } from './budget';
-import { approvalProblem } from './draft-approval';
+import { approvalSnapshot, approvalSnapshotProblem } from './draft-approval';
 import { hasCurrentYouTubeConsent } from './youtube-consent';
 
 /** Scheduler stops auto-retrying a target after this many claims; manual retry stays available. */
@@ -125,8 +125,18 @@ export async function buildNormalizedPost(
 	if (!draft) throw new Error('Draft not found');
 	const variants = await db.select().from(draftVariants).where(eq(draftVariants.draftId, draftId));
 	const media = await db.select().from(draftMedia).where(eq(draftMedia.draftId, draftId));
-	media.sort((a, b) => a.sortOrder - b.sortOrder);
+	return normalizeDraftContent(draft, variants, media, platform);
+}
 
+function normalizeDraftContent(
+	draft: typeof drafts.$inferSelect,
+	variants: (typeof draftVariants.$inferSelect)[],
+	attachments: (typeof draftMedia.$inferSelect)[],
+	platform: string
+): NormalizedPost {
+	const media = [...attachments].sort(
+		(a, b) => a.sortOrder - b.sortOrder || a.storageKey.localeCompare(b.storageKey)
+	);
 	const variant = variants.find((v) => v.platform === platform);
 	const body = variant?.body ?? draft.baseBody;
 	const videoTitle = platform === 'youtube' ? { title: draft.title ?? undefined } : {};
@@ -426,7 +436,16 @@ export async function publishTarget(
 			};
 		}
 	}
-	const reviewProblem = await approvalProblem(db, target.draftId, [target.connectionId], 'subset');
+	const sameRevision = target.approvalRevision
+		? eq(publishTargets.approvalRevision, target.approvalRevision)
+		: isNull(publishTargets.approvalRevision);
+	const review = await approvalSnapshot(db, target.draftId);
+	const reviewProblem = approvalSnapshotProblem(
+		review,
+		[target.connectionId],
+		'subset',
+		target.approvalRevision
+	);
 	if (reviewProblem) {
 		const parked = await db
 			.update(publishTargets)
@@ -435,6 +454,8 @@ export async function publishTarget(
 				and(
 					eq(publishTargets.id, targetId),
 					isNull(publishTargets.remotePostId),
+					sameRevision,
+					eq(publishTargets.attemptCount, target.attemptCount),
 					inArray(publishTargets.status, ['pending', 'scheduled', 'failed'])
 				)
 			)
@@ -500,7 +521,10 @@ export async function publishTarget(
 	let prebuilt: NormalizedPost | null = null;
 	if (options.budget && !options.mustTry && knownPlatform) {
 		try {
-			prebuilt = await buildNormalizedPost(db, target.draftId, knownPlatform);
+			prebuilt =
+				target.approvalRevision && review
+					? normalizeDraftContent(review.draft, review.variants, review.media, knownPlatform)
+					: await buildNormalizedPost(db, target.draftId, knownPlatform);
 			const needed = publishCallEstimate(knownPlatform, prebuilt) + PUBLISH_RESERVE_CALLS;
 			if (options.budget.remaining < needed) {
 				return { status: target.status, skipped: true, deferred: true };
@@ -525,6 +549,7 @@ export async function publishTarget(
 			and(
 				eq(publishTargets.id, targetId),
 				eq(publishTargets.attemptCount, target.attemptCount),
+				sameRevision,
 				or(
 					inArray(publishTargets.status, ['pending', 'failed']),
 					and(eq(publishTargets.status, 'scheduled'), lte(publishTargets.scheduledFor, now)),
@@ -634,7 +659,28 @@ export async function publishTarget(
 		);
 		const meta = parseJson<{ maxCharacters?: number; handle?: string }>(conn.metaJson, {});
 		const provider = getProvider(conn.platform as PlatformId);
-		const baseContent = prebuilt ?? (await buildNormalizedPost(db, target.draftId, conn.platform));
+		let baseContent: NormalizedPost;
+		if (target.approvalRevision) {
+			const approved = await approvalSnapshot(db, target.draftId);
+			const problem = approvalSnapshotProblem(
+				approved,
+				[conn.id],
+				'subset',
+				target.approvalRevision
+			);
+			if (!approved || problem) throw new Error(problem ?? 'Draft not found');
+			if (conn.userId !== approved.draft.userId || conn.status !== 'active') {
+				throw new Error('The approved destination is no longer connected');
+			}
+			baseContent = normalizeDraftContent(
+				approved.draft,
+				approved.variants,
+				approved.media,
+				conn.platform
+			);
+		} else {
+			baseContent = prebuilt ?? (await buildNormalizedPost(db, target.draftId, conn.platform));
+		}
 		const content =
 			conn.platform === 'youtube' || conn.platform === 'instagram'
 				? baseContent
@@ -703,12 +749,14 @@ export async function publishTarget(
 		const resumeFrom = await lastPartialResume(db, targetId);
 		const videoDraft =
 			conn.platform === 'youtube' || conn.platform === 'instagram'
-				? await first(
-						db
-							.select({ approvalHash: drafts.approvalHash })
-							.from(drafts)
-							.where(eq(drafts.id, target.draftId))
-					)
+				? target.approvalRevision
+					? { approvalHash: target.approvalRevision }
+					: await first(
+							db
+								.select({ approvalHash: drafts.approvalHash })
+								.from(drafts)
+								.where(eq(drafts.id, target.draftId))
+						)
 				: null;
 		if (
 			(conn.platform === 'youtube' || conn.platform === 'instagram') &&

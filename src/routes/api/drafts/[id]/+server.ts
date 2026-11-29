@@ -13,14 +13,14 @@ import { loadOwnedDraft } from '$lib/server/draft-record';
 import { deleteMediaObjects } from '$lib/server/media';
 import { fail, handleError, ok } from '$lib/server/http';
 import { draftHasInFlightPublish } from '$lib/server/publish-plan';
-import { requireScope, requireUser } from '$lib/server/require';
+import { requireAnyScope, requireScope, requireUser } from '$lib/server/require';
 import { normalizeSelectedConnectionIds } from '$lib/domain/request-limits';
 
 export const GET: RequestHandler = async ({ params, locals, url }) => {
 	try {
 		const user = requireUser(locals.user);
-		requireScope(locals, 'read');
 		if (url.searchParams.get('view') === 'approval') {
+			requireAnyScope(locals, ['read', 'schedule']);
 			const owned = await first(
 				locals.db
 					.select({ id: drafts.id })
@@ -45,6 +45,7 @@ export const GET: RequestHandler = async ({ params, locals, url }) => {
 			}
 			return ok({ approval: { revision: null, approvedAt: null, destinationIds: [] } });
 		}
+		requireScope(locals, 'read');
 		const draft = await loadOwnedDraft(locals.db, params.id, user.id);
 		if (!draft) return fail('Not found', 404);
 		return ok({ draft });

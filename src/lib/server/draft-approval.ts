@@ -54,7 +54,7 @@ export async function approvalSnapshot(db: AppDb, draftId: string) {
 	const hash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join(
 		''
 	);
-	return { draft, destinations, hash };
+	return { draft, destinations, hash, variants, media };
 }
 
 export function approvedRevision(
@@ -69,13 +69,25 @@ export async function approvalProblem(
 	db: AppDb,
 	draftId: string,
 	connectionIds: string[],
-	mode: 'exact' | 'subset' = 'exact'
+	mode: 'exact' | 'subset' = 'exact',
+	expectedRevision?: string | null
 ): Promise<string | null> {
 	const snapshot = await approvalSnapshot(db, draftId);
+	return approvalSnapshotProblem(snapshot, connectionIds, mode, expectedRevision);
+}
+
+export function approvalSnapshotProblem(
+	snapshot: Awaited<ReturnType<typeof approvalSnapshot>>,
+	connectionIds: string[],
+	mode: 'exact' | 'subset',
+	expectedRevision?: string | null
+): string | null {
 	if (!snapshot) return 'Choose a Fleet project and at least one destination before approval';
-	if (!approvedRevision(snapshot)) {
-		return 'Review and approve this saved draft before publishing';
+	const revision = approvedRevision(snapshot);
+	if (expectedRevision && revision !== expectedRevision) {
+		return 'The draft approval changed. Review the draft before scheduling it again';
 	}
+	if (!revision) return 'Review and approve this saved draft before publishing';
 	const requested = [...new Set(connectionIds)].sort();
 	if (
 		(mode === 'exact' && !sameIds(requested, snapshot.destinations)) ||

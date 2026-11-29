@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS \`publish_targets\` (
 	\`remote_post_id\` text,
 	\`remote_url\` text,
 	\`error_message\` text,
+	\`approval_revision\` text,
 	\`attempt_count\` integer NOT NULL DEFAULT 0,
 	\`job_id\` text,
 	\`created_at\` integer NOT NULL,
@@ -351,6 +352,10 @@ const COLUMN_BACKFILLS: Array<{ table: string; columns: { name: string; ddl: str
 			{ name: 'sha256', ddl: 'sha256 text' },
 			{ name: 'provenance_json', ddl: 'provenance_json text' }
 		]
+	},
+	{
+		table: 'publish_targets',
+		columns: [{ name: 'approval_revision', ddl: 'approval_revision text' }]
 	},
 	{ table: 'api_keys', columns: [{ name: 'scopes', ddl: 'scopes text' }] },
 	{

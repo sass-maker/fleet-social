@@ -65,6 +65,7 @@ export const INTROSPECTION_SQL = `SELECT
   (SELECT group_concat(name, ' ') FROM pragma_table_info('api_keys')) AS api_keys_cols,
   (SELECT group_concat(name, ' ') FROM pragma_table_info('drafts')) AS drafts_cols,
   (SELECT group_concat(name, ' ') FROM pragma_table_info('draft_media')) AS draft_media_cols,
+  (SELECT group_concat(name, ' ') FROM pragma_table_info('publish_targets')) AS publish_targets_cols,
   (SELECT group_concat(name || ':' || "unique", ' ') FROM pragma_index_list('publish_targets')) AS publish_targets_idx,
   (SELECT group_concat(name, ' ') FROM pragma_index_list('oauth_pending')) AS oauth_pending_idx,
   (SELECT group_concat(name, ' ') FROM pragma_index_list('mfa_challenges')) AS mfa_challenges_idx,
@@ -88,7 +89,14 @@ export function readState(row) {
 			.filter(Boolean);
 	/** @type {Map<string, Set<string>>} */
 	const columns = new Map();
-	for (const table of ['users', 'sessions', 'api_keys', 'drafts', 'draft_media']) {
+	for (const table of [
+		'users',
+		'sessions',
+		'api_keys',
+		'drafts',
+		'draft_media',
+		'publish_targets'
+	]) {
 		columns.set(table, new Set(list(row?.[`${table}_cols`])));
 	}
 	/** @type {Map<string, Map<string, boolean>>} */
@@ -186,7 +194,8 @@ export function satisfiedMigrations(state) {
 				idx('draft_media', 'draft_media_draft_sha_idx')
 			)
 		],
-		['0020_generation_slots.sql', all(tables.has('generators'), tables.has('generation_slots'))]
+		['0020_generation_slots.sql', all(tables.has('generators'), tables.has('generation_slots'))],
+		['0021_publish_target_approval_revision.sql', col('publish_targets', 'approval_revision')]
 	]
 		.filter(([, ok]) => ok)
 		.map(([name]) => String(name));

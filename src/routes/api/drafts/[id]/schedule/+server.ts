@@ -6,7 +6,7 @@ import { connections, drafts } from '$lib/server/db/schema';
 import { fail, handleError, ok } from '$lib/server/http';
 import { classifyConnections, ensureTargets } from '$lib/server/publish-plan';
 import { refreshDraftStatus } from '$lib/server/publish';
-import { requireScope, requireUser } from '$lib/server/require';
+import { requireAnyScope, requireUser } from '$lib/server/require';
 import {
 	connectionIdsOverflow,
 	normalizeConnectionIds,
@@ -16,7 +16,7 @@ import {
 export const POST: RequestHandler = async ({ params, request, locals }) => {
 	try {
 		const user = requireUser(locals.user);
-		requireScope(locals, 'write');
+		requireAnyScope(locals, ['write', 'schedule']);
 		const draft = await first(
 			locals.db
 				.select()
@@ -32,7 +32,27 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 		const connectionIds = normalizeConnectionIds(body.connectionIds);
 		const runAt = body.runAt ? new Date(body.runAt) : null;
 		if (!connectionIds.length) return fail('connectionIds required');
-		const reviewProblem = await approvalProblem(locals.db, params.id, connectionIds);
+		const revision: unknown = body.approvalRevision;
+		if (
+			locals.apiKeyScopes?.includes('schedule') &&
+			!locals.apiKeyScopes.includes('write') &&
+			revision === undefined
+		) {
+			return fail('approvalRevision required for approved scheduling', 400);
+		}
+		if (
+			revision !== undefined &&
+			(typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision))
+		) {
+			return fail('Invalid approvalRevision', 400);
+		}
+		const reviewProblem = await approvalProblem(
+			locals.db,
+			params.id,
+			connectionIds,
+			'exact',
+			revision
+		);
 		if (reviewProblem) return fail(reviewProblem, 409);
 		const runAtProblem = runAtError(body.runAt, now);
 		if (runAtProblem) return fail(runAtProblem, 400);
@@ -63,7 +83,15 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 			return fail(error, 409, { alreadyPublished, inFlight });
 		}
 
-		const ensured = await ensureTargets(locals.db, params.id, conns, 'schedule', runAt, now);
+		const ensured = await ensureTargets(
+			locals.db,
+			params.id,
+			conns,
+			'schedule',
+			runAt,
+			now,
+			revision
+		);
 		const blocked = ensured.filter((item) => item.alreadyPublished || item.inFlight);
 		if (blocked.length) {
 			return fail(

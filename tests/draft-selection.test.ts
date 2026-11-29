@@ -1,12 +1,15 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { newId, type AppDb } from '$lib/server/db/client';
-import { approveDraft } from '$lib/server/draft-approval';
-import { connections, drafts, users } from '$lib/server/db/schema';
+import { approvalSnapshot, approveDraft } from '$lib/server/draft-approval';
+import { connections, drafts, publishTargets, users } from '$lib/server/db/schema';
 import { createTestDb, createTestMedia, TEST_ENV } from '$lib/server/db/test';
 import { GET as draftGET, PATCH as draftPATCH } from '../src/routes/api/drafts/[id]/+server';
 import { POST as draftsPOST } from '../src/routes/api/drafts/+server';
 import { POST as duplicatePOST } from '../src/routes/api/drafts/[id]/duplicate/+server';
+
+import { publishTarget } from '$lib/server/publish';
+import { POST as schedulePOST } from '../src/routes/api/drafts/[id]/schedule/+server';
 
 describe('draft selected accounts', () => {
 	let db: AppDb;
@@ -163,6 +166,65 @@ describe('draft selected accounts', () => {
 		expect(row?.selectedConnectionIds).toBe(JSON.stringify([connA]));
 	});
 
+	it('keeps scheduled delivery tied to the requested approval even when a later edit is approved', async () => {
+		const { body } = await createDraft({
+			baseBody: 'first approved copy',
+			selectedConnectionIds: [connA]
+		});
+		const id = body.draft.id;
+		expect(await approveDraft(db, id, userId)).toBeTruthy();
+		const original = (await approvalSnapshot(db, id))!.hash;
+		const runAt = new Date(Date.now() + 60_000);
+		const schedule = (approvalRevision: string | undefined, scopes = ['schedule']) =>
+			schedulePOST({
+				params: { id },
+				request: new Request('https://fleet.example/api/drafts/example/schedule', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({
+						approvalRevision,
+						connectionIds: [connA],
+						runAt: runAt.toISOString()
+					})
+				}),
+				locals: { ...localsFor(), apiKeyScopes: scopes }
+			} as never) as Promise<Response>;
+
+		expect((await schedule('invalid-revision')).status).toBe(400);
+		expect((await schedule(original, ['read'])).status).toBe(403);
+		expect((await schedule(undefined)).status).toBe(400);
+		expect((await schedule(original)).status).toBe(200);
+		const [target] = await db.select().from(publishTargets).where(eq(publishTargets.draftId, id));
+		expect(target.approvalRevision).toBe(original);
+
+		expect((await patchDraft(id, { baseBody: 'second approved copy' })).status).toBe(200);
+		expect(await approveDraft(db, id, userId)).toBeTruthy();
+		const latest = (await approvalSnapshot(db, id))!.hash;
+		expect(latest).not.toBe(original);
+		expect((await schedule(original)).status).toBe(409);
+		let outboundRequests = 0;
+		const result = await publishTarget(db, TEST_ENV, media, target.id, {
+			now: runAt,
+			fetchImpl: async () => {
+				outboundRequests++;
+				return new Response(null, { status: 500 });
+			}
+		});
+		expect(result).toMatchObject({ status: 'failed', skipped: true });
+		expect(result.error).toContain('approval changed');
+		expect(outboundRequests).toBe(0);
+		expect((await schedule(latest)).status).toBe(200);
+		const [rescheduled] = await db
+			.select()
+			.from(publishTargets)
+			.where(eq(publishTargets.draftId, id));
+		expect(rescheduled).toMatchObject({
+			id: target.id,
+			status: 'scheduled',
+			approvalRevision: latest
+		});
+	});
+
 	it('exposes a current approval revision only to a scoped reader of the draft', async () => {
 		const { body } = await createDraft({ baseBody: 'review me', selectedConnectionIds: [connA] });
 		const id = body.draft.id;
@@ -189,6 +251,16 @@ describe('draft selected accounts', () => {
 		expect(approval.revision).toMatch(/^[a-f0-9]{64}$/);
 		expect(approval.approvedAt).toBeTruthy();
 		expect(approval.destinationIds).toEqual([connA]);
+		expect(await (await readApproval(['schedule'])).json()).toEqual(approvedBody);
+		expect(
+			(
+				await draftGET({
+					params: { id },
+					url: new URL('https://fleet.example/api/drafts/example'),
+					locals: { ...localsFor(), apiKeyScopes: ['schedule'] }
+				} as never)
+			).status
+		).toBe(403);
 		expect((await readApproval(['intake'])).status).toBe(403);
 		expect((await readApproval(['read'], 'another-owner')).status).toBe(404);
 

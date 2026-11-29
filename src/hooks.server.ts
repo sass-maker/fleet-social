@@ -273,6 +273,19 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 		}
 	}
 
+	if (event.locals.apiKeyScopes?.length === 1 && event.locals.apiKeyScopes[0] === 'schedule') {
+		const method = event.request.method;
+		const route = event.route.id;
+		const readsApproval =
+			method === 'GET' &&
+			route === '/api/drafts/[id]' &&
+			event.url.searchParams.get('view') === 'approval';
+		const schedulesApprovedDraft = method === 'POST' && route === '/api/drafts/[id]/schedule';
+		if (!readsApproval && !schedulesApprovedDraft) {
+			return deny(path, 403, { error: 'Insufficient scope' }, secureRequest);
+		}
+	}
+
 	// Remember the origin the instance is actually served from, once the request
 	// is authenticated — the scheduler has no request of its own to read it from,
 	// and only a signed-in visitor proves the hostname is the real one.

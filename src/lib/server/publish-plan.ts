@@ -169,7 +169,8 @@ export async function ensureTargets(
 	conns: ConnectionRow[],
 	mode: 'now' | 'schedule',
 	runAt: Date | null,
-	now: Date = new Date()
+	now: Date = new Date(),
+	approvalRevision: string | null = null
 ): Promise<EnsuredTarget[]> {
 	const variants = await db.select().from(draftVariants).where(eq(draftVariants.draftId, draftId));
 	// One read for the whole draft instead of one per connection: D1 counts
@@ -202,6 +203,7 @@ export async function ensureTargets(
 						variantId: variant?.id ?? null,
 						status: mode === 'schedule' ? 'scheduled' : 'pending',
 						scheduledFor: mode === 'schedule' ? runAt : null,
+						approvalRevision,
 						attemptCount: 0,
 						createdAt: now,
 						updatedAt: now
@@ -237,6 +239,7 @@ export async function ensureTargets(
 				status: mode === 'schedule' ? 'scheduled' : 'pending',
 				scheduledFor: mode === 'schedule' ? runAt : null,
 				errorMessage: null,
+				approvalRevision,
 				// Clear orphaned queue claims so a stale jobId cannot fire a
 				// ghost consumer. attemptCount is intentionally preserved here:
 				// silent reuse must not mint a fresh retry budget (explicit
