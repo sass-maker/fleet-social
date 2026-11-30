@@ -456,7 +456,10 @@ describe('publishTarget integration', () => {
 		expect(row?.remotePostId).toBeNull();
 	});
 
-	it('holds an unpinned delivery when the approved draft changes during a credential refresh', async () => {
+	it.each([
+		{ scenario: 'publishes with the same approval', editsDraft: false, outcome: 'published' },
+		{ scenario: 'blocks a changed draft', editsDraft: true, outcome: 'failed' }
+	])('$scenario during an unpinned credential refresh', async ({ editsDraft, outcome }) => {
 		const ownDraft = await extraDraft('original approved content');
 		const targetId = newId();
 		const now = new Date();
@@ -473,17 +476,19 @@ describe('publishTarget integration', () => {
 			.update(publishTargets)
 			.set({ approvalRevision: null })
 			.where(eq(publishTargets.id, targetId));
-		const refresh = async () => {
-			await db.update(drafts).set({ baseBody: 'unapproved edit' }).where(eq(drafts.id, ownDraft));
+		const refresh = vi.fn(async () => {
+			if (editsDraft) {
+				await db.update(drafts).set({ baseBody: 'unapproved edit' }).where(eq(drafts.id, ownDraft));
+			}
 			return Response.json({
-				accessJwt: 'a',
-				refreshJwt: 'r',
+				accessJwt: 'refreshed-access',
+				refreshJwt: 'refreshed-session',
 				did: 'did:plc:test',
 				handle: 'test.bsky.social'
 			});
-		};
+		});
 		const post = vi.fn(() =>
-			Response.json({ uri: 'at://did:plc:test/app.bsky.feed.post/unexpected', cid: 'cid' })
+			Response.json({ uri: 'at://did:plc:test/app.bsky.feed.post/refreshed', cid: 'cid' })
 		);
 		const result = await publishTargetCore(db, TEST_ENV, store, targetId, {
 			fetchImpl: mockFetch({
@@ -492,9 +497,10 @@ describe('publishTarget integration', () => {
 				'com.atproto.repo.createRecord': post
 			})
 		});
-		expect(result.status).toBe('failed');
-		expect(result.error).toMatch(/approval changed/i);
-		expect(post).not.toHaveBeenCalled();
+		expect(refresh).toHaveBeenCalledTimes(1);
+		expect(result.status).toBe(outcome);
+		expect(post).toHaveBeenCalledTimes(editsDraft ? 0 : 1);
+		if (editsDraft) expect(result.error).toMatch(/approval changed/i);
 	});
 
 	it('publishes to bluesky with mocked HTTP', async () => {

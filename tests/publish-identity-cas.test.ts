@@ -7,7 +7,7 @@ import { connections, drafts, publishTargets, users } from '$lib/server/db/schem
 import { approvalSnapshot, approveDraft } from '$lib/server/draft-approval';
 import { persistCredentialsIfCurrent, refreshWithStoredRetry } from '$lib/server/publish';
 
-it('does not overwrite a reconnect that wins during credential refresh', async () => {
+it('rejects a mismatched approval fingerprint and a reconnect during credential refresh', async () => {
 	const { db, close } = await createTestDb();
 	try {
 		const now = new Date();
@@ -62,6 +62,24 @@ it('does not overwrite a reconnect that wins during credential refresh', async (
 			createdAt: now,
 			updatedAt: now
 		});
+		const approval = {
+			draftId,
+			approvalRevision: snapshot!.hash,
+			approvalFingerprint: snapshot!.hash
+		};
+		const refreshed = { xUserId: 'account-a', accessToken: 'refreshed-token' };
+		await expect(
+			persistCredentialsIfCurrent(
+				db,
+				TEST_ENV,
+				{ ...approval, approvalFingerprint: 'mismatched-fingerprint' },
+				staleConnection,
+				oldCiphertext,
+				refreshed
+			)
+		).rejects.toThrow('The draft or its destination changed before publishing');
+		const [unchanged] = await db.select().from(connections).where(eq(connections.id, connectionId));
+		expect(unchanged.credentialsEncrypted).toBe(oldCiphertext);
 
 		const reconnectCiphertext = await encryptJson(
 			{ xUserId: 'account-b', accessToken: 'reconnected-token' },
@@ -77,21 +95,7 @@ it('does not overwrite a reconnect that wins during credential refresh', async (
 			.where(eq(connections.id, connectionId));
 
 		await expect(
-			persistCredentialsIfCurrent(
-				db,
-				TEST_ENV,
-				{
-					draftId,
-					approvalRevision: snapshot!.hash,
-					approvalFingerprint: snapshot!.hash
-				},
-				staleConnection,
-				oldCiphertext,
-				{
-					xUserId: 'account-a',
-					accessToken: 'refreshed-token'
-				}
-			)
+			persistCredentialsIfCurrent(db, TEST_ENV, approval, staleConnection, oldCiphertext, refreshed)
 		).rejects.toThrow(/approval changed/i);
 		const [after] = await db.select().from(connections).where(eq(connections.id, connectionId));
 		expect(after.credentialsEncrypted).toBe(reconnectCiphertext);
