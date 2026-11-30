@@ -370,8 +370,14 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 						results.push({ id: write.id, ok: true, status: 'cancelled' });
 					} else if (latest?.remotePostId || latest?.status === 'published') {
 						results.push({ id: write.id, ok: false, error: 'Already published' });
-					} else {
+					} else if (latest?.status === 'publishing') {
 						results.push({ id: write.id, ok: false, error: 'Already publishing' });
+					} else {
+						results.push({
+							id: write.id,
+							ok: false,
+							error: 'Approval or delivery state changed. Review before trying again.'
+						});
 					}
 				}
 			}

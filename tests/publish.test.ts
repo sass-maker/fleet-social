@@ -456,6 +456,47 @@ describe('publishTarget integration', () => {
 		expect(row?.remotePostId).toBeNull();
 	});
 
+	it('holds an unpinned delivery when the approved draft changes during a credential refresh', async () => {
+		const ownDraft = await extraDraft('original approved content');
+		const targetId = newId();
+		const now = new Date();
+		await db.insert(publishTargets).values({
+			id: targetId,
+			draftId: ownDraft,
+			connectionId: connBsky,
+			status: 'pending',
+			createdAt: now,
+			updatedAt: now
+		});
+		await approveTestTarget(db, targetId);
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: null })
+			.where(eq(publishTargets.id, targetId));
+		const refresh = async () => {
+			await db.update(drafts).set({ baseBody: 'unapproved edit' }).where(eq(drafts.id, ownDraft));
+			return Response.json({
+				accessJwt: 'a',
+				refreshJwt: 'r',
+				did: 'did:plc:test',
+				handle: 'test.bsky.social'
+			});
+		};
+		const post = vi.fn(() =>
+			Response.json({ uri: 'at://did:plc:test/app.bsky.feed.post/unexpected', cid: 'cid' })
+		);
+		const result = await publishTargetCore(db, TEST_ENV, store, targetId, {
+			fetchImpl: mockFetch({
+				'com.atproto.server.refreshSession': refresh,
+				'com.atproto.server.createSession': refresh,
+				'com.atproto.repo.createRecord': post
+			})
+		});
+		expect(result.status).toBe('failed');
+		expect(result.error).toMatch(/approval changed/i);
+		expect(post).not.toHaveBeenCalled();
+	});
+
 	it('publishes to bluesky with mocked HTTP', async () => {
 		const targetId = newId();
 		const now = new Date();

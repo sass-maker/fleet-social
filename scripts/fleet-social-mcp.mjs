@@ -136,9 +136,11 @@ export function buildFleetSocialMcp({
 				...message(
 					result.approval.revision
 						? 'Draft approval available.'
-						: result.reason === 'legacy_approval_requires_review'
-							? 'Review and reapprove this legacy draft in Fleet Social before scheduling.'
-							: 'The draft needs approval in Fleet Social.'
+						: result.reason === 'destinations_require_verification'
+							? 'Reconnect and verify every destination in Fleet Social before scheduling.'
+							: result.reason === 'legacy_approval_requires_review'
+								? 'Review and reapprove this legacy draft in Fleet Social before scheduling.'
+								: 'The draft needs approval in Fleet Social.'
 				),
 				structuredContent: result
 			};

@@ -462,6 +462,73 @@ describe('draft selected accounts', () => {
 		});
 	});
 
+	it('withholds the schedule receipt when an approved account needs verification', async () => {
+		const connectionId = newId();
+		const now = new Date();
+		await db.insert(connections).values({
+			id: connectionId,
+			userId,
+			platform: 'x',
+			handle: '@legacy',
+			credentialsEncrypted: '{}',
+			metaJson: 'null',
+			status: 'active',
+			createdAt: now,
+			updatedAt: now
+		});
+		const { body } = await createDraft({
+			baseBody: 'Legacy account',
+			selectedConnectionIds: [connectionId]
+		});
+		const id = body.draft.id;
+		expect(await approveDraft(db, id, userId)).toBeTruthy();
+		const response = await draftGET({
+			params: { id },
+			url: new URL(`http://localhost/api/drafts/${id}?view=approval`),
+			locals: { ...localsFor(), apiKeyScopes: ['read', 'schedule'] }
+		} as never);
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			approval: { revision: null, approvedAt: null, destinationIds: [] },
+			reason: 'destinations_require_verification'
+		});
+	});
+
+	it('rejects a second stale strict schedule in the same millisecond', async () => {
+		const { body } = await createDraft({
+			baseBody: 'Atomic replay',
+			selectedConnectionIds: [connA]
+		});
+		const id = body.draft.id;
+		expect(await approveDraft(db, id, userId)).toBeTruthy();
+		const snapshot = (await approvalSnapshot(db, id))!;
+		const now = new Date(snapshot.approvalVersion);
+		const runAt = new Date(now.getTime() + 60_000);
+		const input = {
+			draftId: id,
+			userId,
+			conns: snapshot.destinationRows,
+			runAt,
+			now,
+			revision: snapshot.hash,
+			draftSelectedConnectionIds: snapshot.draft.selectedConnectionIds!,
+			approvalVersion: snapshot.approvalVersion,
+			expectedConnections: snapshot.destinationRows
+		};
+		expect(await scheduleApprovedTargetsAtomically(db, input)).toHaveLength(1);
+		await expect(
+			scheduleApprovedTargetsAtomically(db, {
+				...input,
+				runAt: new Date(runAt.getTime() + 60_000)
+			})
+		).rejects.toMatchObject({ status: 409 });
+		const [scheduled] = await db
+			.select()
+			.from(publishTargets)
+			.where(eq(publishTargets.draftId, id));
+		expect(scheduled.scheduledFor).toEqual(runAt);
+	});
+
 	it('does not partially schedule strict destinations when one row is blocked', async () => {
 		const { body } = await createDraft({
 			baseBody: 'atomic schedule',

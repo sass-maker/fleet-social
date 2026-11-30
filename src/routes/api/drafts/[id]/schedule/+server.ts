@@ -1,5 +1,6 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
+import { requiresScheduleApproval } from '$lib/domain/api-scopes';
 import { first } from '$lib/server/db/client';
 import {
 	approvalSnapshot,
@@ -27,9 +28,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 	try {
 		const user = requireUser(locals.user);
 		requireAnyScope(locals, ['write', 'schedule']);
-		const scheduleOnly = Boolean(
-			locals.apiKeyScopes?.includes('schedule') && !locals.apiKeyScopes.includes('write')
-		);
+		const scheduleOnly = requiresScheduleApproval(locals.apiKeyScopes);
 		const draft = await first(
 			locals.db
 				.select()
@@ -46,11 +45,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 		const runAt = body.runAt ? new Date(body.runAt) : null;
 		if (!connectionIds.length) return fail('connectionIds required');
 		const revision: unknown = body.approvalRevision;
-		if (
-			locals.apiKeyScopes?.includes('schedule') &&
-			!locals.apiKeyScopes.includes('write') &&
-			revision === undefined
-		) {
+		if (scheduleOnly && revision === undefined) {
 			return fail('approvalRevision required for approved scheduling', 400);
 		}
 		if (

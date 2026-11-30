@@ -46,7 +46,8 @@ import { countingFetch, type SubrequestBudget } from './budget';
 import {
 	approvalSnapshot,
 	approvalSnapshotProblem,
-	approvedProviderIdentity
+	approvedProviderIdentity,
+	approvedRevision
 } from './draft-approval';
 import type { PublishTargetRow } from './publish-plan';
 import { hasCurrentYouTubeConsent } from './youtube-consent';
@@ -102,10 +103,13 @@ export function isAuthFailure(err: unknown, message: string): boolean {
  * unclassified 500 stays retryable exactly as before).
  */
 export function isFailureRetryable(err: unknown, message: string): boolean {
+	if (err instanceof PublishApprovalError) return false;
 	const classified = classifyProviderError(err);
 	if (classified.code) return classified.retryable === true;
 	return isRetryableError(message);
 }
+
+class PublishApprovalError extends Error {}
 
 /**
  * Retryable failures stay claimable — the target is rescheduled with backoff
@@ -445,13 +449,15 @@ export async function publishTarget(
 		? eq(publishTargets.approvalRevision, target.approvalRevision)
 		: isNull(publishTargets.approvalRevision);
 	const review = await approvalSnapshot(db, target.draftId);
-	const reviewProblem = approvalSnapshotProblem(
+	const reviewRevision = approvedRevision(review);
+	const problemAtClaim = approvalSnapshotProblem(
 		review,
 		[target.connectionId],
 		'subset',
 		target.approvalRevision
 	);
-	if (reviewProblem) {
+	if (problemAtClaim || !review || !reviewRevision) {
+		const reviewProblem = problemAtClaim ?? 'Review and approve this saved draft before publishing';
 		const parked = await db
 			.update(publishTargets)
 			.set({ status: 'failed', errorMessage: reviewProblem, jobId: null, updatedAt: now })
@@ -521,22 +527,21 @@ export async function publishTarget(
 	}
 
 	// Built before the claim when there is a budget to check it against, so a
-	// target that would not fit is left exactly as it was. Reused below.
-	let prebuilt: NormalizedPost | null = null;
+	// target that would not fit is left exactly as it was.
 	if (options.budget && !options.mustTry && knownPlatform) {
 		try {
-			prebuilt =
-				target.approvalRevision && review
-					? normalizeDraftContent(review.draft, review.variants, review.media, knownPlatform)
-					: await buildNormalizedPost(db, target.draftId, knownPlatform);
+			const prebuilt = normalizeDraftContent(
+				review.draft,
+				review.variants,
+				review.media,
+				knownPlatform
+			);
 			const needed = publishCallEstimate(knownPlatform, prebuilt) + PUBLISH_RESERVE_CALLS;
 			if (options.budget.remaining < needed) {
 				return { status: target.status, skipped: true, deferred: true };
 			}
 		} catch {
-			// Nothing to estimate from (a missing draft): the normal path
-			// below reports that properly.
-			prebuilt = null;
+			// Invalid draft content is reported by the normal publish path.
 		}
 	}
 
@@ -664,28 +669,22 @@ export async function publishTarget(
 		);
 		const meta = parseJson<{ maxCharacters?: number; handle?: string }>(conn.metaJson, {});
 		const provider = getProvider(conn.platform as PlatformId);
-		let baseContent: NormalizedPost;
-		if (target.approvalRevision) {
-			const approved = await approvalSnapshot(db, target.draftId);
-			const problem = approvalSnapshotProblem(
-				approved,
-				[conn.id],
-				'subset',
-				target.approvalRevision
+		const approved = await approvalSnapshot(db, target.draftId);
+		const problem = approvalSnapshotProblem(approved, [conn.id], 'subset', reviewRevision);
+		if (problem || approved?.hash !== review.hash) {
+			throw new PublishApprovalError(
+				problem ?? 'The draft or its destination changed before publishing'
 			);
-			if (!approved || problem) throw new Error(problem ?? 'Draft not found');
-			if (conn.userId !== approved.draft.userId || conn.status === 'disconnected') {
-				throw new Error('The approved destination is no longer connected');
-			}
-			baseContent = normalizeDraftContent(
-				approved.draft,
-				approved.variants,
-				approved.media,
-				conn.platform
-			);
-		} else {
-			baseContent = prebuilt ?? (await buildNormalizedPost(db, target.draftId, conn.platform));
 		}
+		if (conn.userId !== approved.draft.userId || conn.status === 'disconnected') {
+			throw new PublishApprovalError('The approved destination is no longer connected');
+		}
+		const baseContent = normalizeDraftContent(
+			approved.draft,
+			approved.variants,
+			approved.media,
+			conn.platform
+		);
 		const content =
 			conn.platform === 'youtube' || conn.platform === 'instagram'
 				? baseContent
@@ -762,7 +761,7 @@ export async function publishTarget(
 			}
 		}
 
-		if (target.approvalRevision) {
+		{
 			// Refresh and alignment are network calls. A reconnect can replace the
 			// row behind this target while either is in flight, so re-read both the
 			// approval and connection immediately before handing credentials to a
@@ -775,16 +774,20 @@ export async function publishTarget(
 				latestApproval,
 				[conn.id],
 				'subset',
-				target.approvalRevision
+				reviewRevision
 			);
-			if (latestProblem) throw new Error(latestProblem);
+			if (latestProblem || latestApproval?.hash !== review.hash) {
+				throw new PublishApprovalError(
+					latestProblem ?? 'The draft or its destination changed before publishing'
+				);
+			}
 			if (
 				!latestConnection ||
 				latestConnection.userId !== conn.userId ||
 				latestConnection.platform !== conn.platform ||
 				latestConnection.status === 'disconnected'
 			) {
-				throw new Error('The approved destination is no longer connected');
+				throw new PublishApprovalError('The approved destination is no longer connected');
 			}
 			if (latestConnection.credentialsEncrypted !== credentialCiphertext) {
 				workingCreds = await decryptJson<ConnectionCredentials>(
@@ -799,7 +802,7 @@ export async function publishTarget(
 			const providerIdentity = approvedProviderIdentity(latestApproval, conn.id);
 			const credentialIdentity = connectionCredentialIdentity(conn.platform, workingCreds);
 			if (providerIdentity && credentialIdentity !== providerIdentity) {
-				throw new Error(
+				throw new PublishApprovalError(
 					'The approved provider account changed. Review the draft before publishing'
 				);
 			}
@@ -1016,13 +1019,17 @@ async function assertApprovedCredentials(
 		'subset',
 		target.approvalRevision
 	);
-	if (problem) throw new Error(problem);
+	if (problem) throw new PublishApprovalError(problem);
 	if (connection.status === 'disconnected') {
-		throw new Error('The approved destination is no longer connected (identity check)');
+		throw new PublishApprovalError(
+			'The approved destination is no longer connected (identity check)'
+		);
 	}
 	const identity = approvedProviderIdentity(snapshot, connection.id);
 	if (identity && connectionCredentialIdentity(connection.platform, credentials) !== identity) {
-		throw new Error('The approved provider account changed. Review the draft before publishing');
+		throw new PublishApprovalError(
+			'The approved provider account changed. Review the draft before publishing'
+		);
 	}
 }
 

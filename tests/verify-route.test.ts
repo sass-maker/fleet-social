@@ -179,46 +179,50 @@ describe('POST /api/connections/[id]/verify — session only, gate before write'
 		vi.unstubAllGlobals();
 	});
 
-	it('syncs a verified Threads account id into metadata and credentials', async () => {
-		const conn = await addConnection(ownerId, {
-			platform: 'threads',
-			handle: '@owner',
-			credentialsEncrypted: await encryptJson(
-				{
-					accessToken: 'threads-token',
-					threadsUserId: 'old-id',
-					threadsUsername: 'owner',
-					expiresAt: Date.now() - 60_000
-				},
-				TEST_ENV.APP_ENCRYPTION_KEY
-			),
-			metaJson: JSON.stringify({ threadsUserId: 'old-id', maxCharacters: 500, keep: 'value' })
-		});
-		vi.stubGlobal(
-			'fetch',
-			vi.fn(async (input: RequestInfo | URL) =>
-				String(input).includes('refresh_access_token')
-					? Response.json({ access_token: 'refreshed-token', expires_in: 5184000 })
-					: Response.json({ id: 'verified-id', username: 'owner', name: 'Owner' })
-			)
-		);
+	it.each([false, true])(
+		'syncs a verified Threads account id (missing metadata: %s)',
+		async (missingMetadata) => {
+			const conn = await addConnection(ownerId, {
+				platform: 'threads',
+				handle: '@owner',
+				credentialsEncrypted: await encryptJson(
+					{
+						accessToken: 'threads-token',
+						threadsUserId: 'old-id',
+						threadsUsername: 'owner',
+						expiresAt: Date.now() - 60_000
+					},
+					TEST_ENV.APP_ENCRYPTION_KEY
+				),
+				metaJson: missingMetadata
+					? '{}'
+					: JSON.stringify({ threadsUserId: 'old-id', maxCharacters: 500, keep: 'value' })
+			});
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (input: RequestInfo | URL) =>
+					String(input).includes('refresh_access_token')
+						? Response.json({ access_token: 'refreshed-token', expires_in: 5184000 })
+						: Response.json({ id: 'verified-id', username: 'owner', name: 'Owner' })
+				)
+			);
 
-		const res = await verify(conn);
-		expect(res.status).toBe(200);
-		const row = await statusOf(conn);
-		const metadata = JSON.parse(row.metaJson ?? '{}') as Record<string, unknown>;
-		expect(metadata).toMatchObject({
-			threadsUserId: 'verified-id',
-			maxCharacters: 500,
-			keep: 'value'
-		});
-		const credentials = await decryptJson<{ threadsUserId?: string }>(
-			row.credentialsEncrypted,
-			TEST_ENV.APP_ENCRYPTION_KEY
-		);
-		expect(credentials.threadsUserId).toBe('verified-id');
-		vi.unstubAllGlobals();
-	});
+			const res = await verify(conn);
+			expect(res.status).toBe(200);
+			const row = await statusOf(conn);
+			const metadata = JSON.parse(row.metaJson ?? '{}') as Record<string, unknown>;
+			expect(metadata).toMatchObject({
+				threadsUserId: 'verified-id',
+				...(!missingMetadata ? { maxCharacters: 500, keep: 'value' } : {})
+			});
+			const credentials = await decryptJson<{ threadsUserId?: string }>(
+				row.credentialsEncrypted,
+				TEST_ENV.APP_ENCRYPTION_KEY
+			);
+			expect(credentials.threadsUserId).toBe('verified-id');
+			vi.unstubAllGlobals();
+		}
+	);
 
 	it('does not expire replacement credentials after a delayed Threads refresh rejection', async () => {
 		const conn = await addConnection(ownerId, {

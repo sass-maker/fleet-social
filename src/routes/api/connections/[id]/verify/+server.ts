@@ -143,7 +143,6 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 				return fail('Account changed while verifying — reload and try again', 409);
 		} else if (conn.platform === 'threads') {
 			let checkCreds = creds;
-			let expectedCredentialCiphertext = conn.credentialsEncrypted;
 			const refresher = getProvider('threads').refreshIfNeeded;
 			if (refresher) {
 				try {
@@ -157,19 +156,11 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 								credentialsEncrypted: refreshedCiphertext,
 								updatedAt: new Date()
 							})
-							.where(
-								and(
-									owned,
-									eq(connections.credentialsEncrypted, expectedCredentialCiphertext),
-									eq(connections.metaJson, conn.metaJson),
-									eq(connections.status, conn.status)
-								)
-							)
+							.where(observedWhere())
 							.returning({ id: connections.id });
 						if (!stored.length) {
 							return fail('Account changed while verifying — reload and try again', 409);
 						}
-						expectedCredentialCiphertext = refreshedCiphertext;
 						observedCredentialCiphertext = refreshedCiphertext;
 					}
 				} catch (err) {
@@ -230,14 +221,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					...(metaPatch ? { metaJson: metaPatch } : {}),
 					updatedAt: new Date()
 				})
-				.where(
-					and(
-						owned,
-						eq(connections.credentialsEncrypted, expectedCredentialCiphertext),
-						eq(connections.metaJson, conn.metaJson),
-						eq(connections.status, conn.status)
-					)
-				)
+				.where(observedWhere())
 				.returning({ id: connections.id });
 			if (!updated.length)
 				return fail('Account changed while verifying — reload and try again', 409);
@@ -264,10 +248,13 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 					}
 				} catch (err) {
 					if ((err as { status?: number } | null)?.status === 401) {
-						await locals.db
+						const expired = await locals.db
 							.update(connections)
 							.set({ status: 'expired', updatedAt: new Date() })
-							.where(observedWhere());
+							.where(observedWhere())
+							.returning({ id: connections.id });
+						if (!expired.length)
+							return fail('Account changed while verifying — reload and try again', 409);
 						return fail('Token expired — reconnect', 401);
 					}
 				}

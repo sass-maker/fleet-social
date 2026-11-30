@@ -47,24 +47,21 @@ const PROVIDER_ID_KEYS: Record<string, string> = {
 	mastodon: 'mastodonAccountId'
 };
 
-function providerDestinationKey(connection: {
+export function providerDestinationKey(connection: {
 	platform: string;
 	instanceUrl: string | null;
 	metaJson: string | null;
-}): string {
+}): string | null {
 	let meta: Record<string, unknown> = {};
 	try {
-		meta = JSON.parse(connection.metaJson ?? '{}') as Record<string, unknown>;
+		const value: unknown = JSON.parse(connection.metaJson ?? '{}');
+		if (value && typeof value === 'object') meta = value as Record<string, unknown>;
 	} catch {
-		// A malformed legacy row falls back to its handle and instance identity.
+		// The owner must verify a canonical provider identity before MCP can schedule.
 	}
 	const idKey = PROVIDER_ID_KEYS[connection.platform];
 	const providerId = idKey ? meta[idKey] : null;
-	if (typeof providerId !== 'string' || !providerId.trim()) {
-		throw Object.assign(new Error('Reconnect and verify every destination before MCP scheduling'), {
-			status: 409
-		});
-	}
+	if (typeof providerId !== 'string' || !providerId.trim()) return null;
 	const instance = connection.platform === 'mastodon' ? (connection.instanceUrl ?? '') : '';
 	return `${connection.platform}\u0000${instance}\u0000id:${providerId.trim()}`;
 }
@@ -398,6 +395,11 @@ export async function scheduleApprovedTargetsAtomically(
 	}
 ): Promise<PublishTargetRow[]> {
 	const destinationKeys = input.expectedConnections.map(providerDestinationKey);
+	if (destinationKeys.includes(null)) {
+		throw Object.assign(new Error('Reconnect and verify every destination before MCP scheduling'), {
+			status: 409
+		});
+	}
 	if (new Set(destinationKeys).size !== destinationKeys.length) {
 		throw Object.assign(new Error('Duplicate provider destination in approved selection'), {
 			status: 409
@@ -479,7 +481,7 @@ export async function scheduleApprovedTargetsAtomically(
 	`;
 	const connectionIds = rows.map((row) => row.connectionId);
 	const statusWrite = sql`
-		UPDATE drafts SET status = 'scheduled', updated_at = ${input.now.getTime()}
+		UPDATE drafts SET status = 'scheduled', updated_at = MAX(updated_at + 1, ${input.now.getTime()})
 		WHERE id = ${input.draftId} AND user_id = ${input.userId}
 			AND approval_hash = ${input.revision} AND approved_at IS NOT NULL
 			AND updated_at = ${input.approvalVersion}

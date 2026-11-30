@@ -34,6 +34,10 @@ export function hasApiScope(scopes: ApiScope[] | null | undefined, scope: ApiSco
 	return false;
 }
 
+export function requiresScheduleApproval(scopes: readonly string[] | null | undefined): boolean {
+	return Boolean(scopes?.includes(SCOPE_SCHEDULE) && !scopes.includes(SCOPE_WRITE));
+}
+
 /** Sanitize a rotation request's scopes: unknown entries dropped, empty → full. */
 export function normalizeApiScopes(input: unknown): ApiScope[] {
 	if (!Array.isArray(input)) return [...ALL_SCOPES];

@@ -256,7 +256,8 @@ export function createOAuthCallback(opts: OAuthCallbackOptions): RequestHandler 
 						SELECT 1 FROM connections c
 						WHERE c.user_id = ${pending.userId} AND c.platform = ${opts.platform}
 							${instanceGuard}
-							AND json_extract(c.meta_json, ${`$.${opts.accountIdKey}`}) IS ${providerId}
+							AND CASE WHEN json_valid(c.meta_json)
+								THEN json_extract(c.meta_json, ${`$.${opts.accountIdKey}`}) END IS ${providerId}
 					)
 					RETURNING id
 				`);
