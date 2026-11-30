@@ -49,7 +49,6 @@ import {
 	approvedProviderIdentity,
 	approvedRevision
 } from './draft-approval';
-import type { PublishTargetRow } from './publish-plan';
 import { hasCurrentYouTubeConsent } from './youtube-consent';
 
 /** Scheduler stops auto-retrying a target after this many claims; manual retry stays available. */
