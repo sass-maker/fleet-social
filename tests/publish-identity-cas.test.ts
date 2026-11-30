@@ -53,18 +53,15 @@ it('does not overwrite a reconnect that wins during credential refresh', async (
 			.select()
 			.from(connections)
 			.where(eq(connections.id, connectionId));
-		const [target] = await db
-			.insert(publishTargets)
-			.values({
-				id: newId(),
-				draftId,
-				connectionId,
-				status: 'pending',
-				approvalRevision: snapshot!.hash,
-				createdAt: now,
-				updatedAt: now
-			})
-			.returning();
+		await db.insert(publishTargets).values({
+			id: newId(),
+			draftId,
+			connectionId,
+			status: 'pending',
+			approvalRevision: snapshot!.hash,
+			createdAt: now,
+			updatedAt: now
+		});
 
 		const reconnectCiphertext = await encryptJson(
 			{ xUserId: 'account-b', accessToken: 'reconnected-token' },
@@ -80,10 +77,21 @@ it('does not overwrite a reconnect that wins during credential refresh', async (
 			.where(eq(connections.id, connectionId));
 
 		await expect(
-			persistCredentialsIfCurrent(db, TEST_ENV, target, staleConnection, oldCiphertext, {
-				xUserId: 'account-a',
-				accessToken: 'refreshed-token'
-			})
+			persistCredentialsIfCurrent(
+				db,
+				TEST_ENV,
+				{
+					draftId,
+					approvalRevision: snapshot!.hash,
+					approvalFingerprint: snapshot!.hash
+				},
+				staleConnection,
+				oldCiphertext,
+				{
+					xUserId: 'account-a',
+					accessToken: 'refreshed-token'
+				}
+			)
 		).rejects.toThrow(/approval changed/i);
 		const [after] = await db.select().from(connections).where(eq(connections.id, connectionId));
 		expect(after.credentialsEncrypted).toBe(reconnectCiphertext);

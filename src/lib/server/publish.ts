@@ -113,8 +113,8 @@ class PublishApprovalError extends Error {}
 
 type PublishApprovalContext = {
 	draftId: string;
-	approvalRevision: string | null;
-	approvalFingerprint?: string;
+	approvalRevision: string;
+	approvalFingerprint: string;
 };
 
 /**
@@ -1022,7 +1022,6 @@ async function assertApprovedCredentials(
 	connection: typeof connections.$inferSelect,
 	credentials: ConnectionCredentials
 ) {
-	if (!target.approvalRevision) return;
 	const snapshot = await approvalSnapshot(db, target.draftId);
 	const problem = approvalSnapshotProblem(
 		snapshot,
@@ -1030,7 +1029,7 @@ async function assertApprovedCredentials(
 		'subset',
 		target.approvalRevision
 	);
-	if (problem || (target.approvalFingerprint && snapshot?.hash !== target.approvalFingerprint)) {
+	if (problem || snapshot?.hash !== target.approvalFingerprint) {
 		throw new PublishApprovalError(
 			problem ?? 'The draft or its destination changed before publishing'
 		);
