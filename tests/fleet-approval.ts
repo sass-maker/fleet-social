@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { AppDb } from '$lib/server/db/client';
 import { drafts, publishTargets } from '$lib/server/db/schema';
 import { approvalSnapshot, approveDraft } from '$lib/server/draft-approval';
@@ -22,6 +22,13 @@ export async function approveTestTargets(db: AppDb, draftId: string, connectionI
 			.update(drafts)
 			.set({ approvalHash: snapshot.hash, approvedAt: new Date() })
 			.where(eq(drafts.id, draftId));
+	}
+	const snapshot = await approvalSnapshot(db, draftId);
+	if (snapshot) {
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: snapshot.draft.approvalHash })
+			.where(and(eq(publishTargets.draftId, draftId), isNull(publishTargets.approvalRevision)));
 	}
 }
 

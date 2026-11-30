@@ -1,6 +1,6 @@
 import { loadDraftSummaries, loadQueueList } from './post-list';
 import type { AppDb } from './db/client';
-import { approvalSnapshot } from './draft-approval';
+import { approvalSnapshot, approvedRevision } from './draft-approval';
 import { listSlots } from './generation';
 import { slotDisplayState } from '$lib/domain/generation';
 
@@ -80,5 +80,5 @@ export async function loadPlanner(db: AppDb, userId: string) {
 
 export async function currentApproval(db: AppDb, id: string) {
 	const snapshot = await approvalSnapshot(db, id);
-	return Boolean(snapshot?.draft.approvedAt && snapshot.draft.approvalHash === snapshot.hash);
+	return approvedRevision(snapshot) !== null;
 }

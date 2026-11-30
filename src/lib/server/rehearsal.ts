@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { createClient } from '@libsql/client';
+import { createClient } from '@libsql/client/node';
 import { drizzle } from 'drizzle-orm/libsql';
 import { eq } from 'drizzle-orm';
 import { json, type RequestEvent } from '@sveltejs/kit';

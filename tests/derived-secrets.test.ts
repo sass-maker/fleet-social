@@ -86,4 +86,14 @@ describe('wrap-worker scheduler derivation', () => {
 		expect(handler).toContain("console.error('[scheduler] tick rejected with HTTP '");
 		expect(handler).toContain("console.error('[scheduler] tick failed:'");
 	});
+
+	it('limits bodyless JSON normalization to advertised machine mutations without cookies', () => {
+		const fetchPath = source.match(/fetch\(request, env, ctx\)[\s\S]*?\n\t\},/)?.[0];
+		expect(fetchPath).toContain("!request.headers.has('Cookie')");
+		expect(fetchPath).toContain('(cancel|retry|reschedule)');
+		expect(fetchPath).toContain('duplicate');
+		expect(fetchPath).toContain('media');
+		expect(fetchPath).toContain('variants');
+		expect(fetchPath).toContain('scheduler');
+	});
 });

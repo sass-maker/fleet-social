@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createClient, type Client } from '@libsql/client';
+import { createClient, type Client } from '@libsql/client/node';
 import { handle } from '../src/hooks.server';
 import { createD1Db } from '$lib/server/db/client';
 import { rotateTickToken } from '$lib/server/tick-token';
 import { ensureSchema } from '$lib/server/db/init-sql';
+import { rotateApiKey } from '$lib/server/api-keys';
+import { users } from '$lib/server/db/schema';
 
 /**
  * The authorization boundary around /api/internal/tick, exercised through the
@@ -45,10 +47,11 @@ function d1Shim(client: Client): D1Database {
 const SCHEDULER_SECRET = 'scheduler-secret-0123456789abcdef';
 const API_TOKEN = 'api-token-0123456789abcdef';
 
-describe('internal api authorization', () => {
+describe('bearer authorization in the request hook', () => {
 	let client: Client;
 	let binding: D1Database;
 	let tickToken = '';
+	let scheduleKey = '';
 	let close: () => void;
 
 	beforeAll(async () => {
@@ -56,14 +59,27 @@ describe('internal api authorization', () => {
 		close = () => client.close();
 		binding = d1Shim(client);
 		await ensureSchema(binding);
-		tickToken = (await rotateTickToken(createD1Db(binding) as never)).token;
+		const db = createD1Db(binding);
+		tickToken = (await rotateTickToken(db)).token;
+		const now = new Date();
+		await db.insert(users).values({
+			id: 'test-owner',
+			email: 'owner@localhost',
+			passwordHash: 'not-used',
+			timezone: 'UTC',
+			createdAt: now,
+			updatedAt: now
+		});
+		scheduleKey = (await rotateApiKey(db, 'test-owner', ['schedule'])).raw;
 	});
 	afterAll(() => close());
 
 	/** Call the hook the way SvelteKit would, and report whether it resolved. */
 	async function request(
 		path: string,
-		bearer?: string
+		bearer?: string,
+		method = 'POST',
+		routeId = path
 	): Promise<{ bypassed: boolean; status: number; body: string }> {
 		let bypassed = false;
 		const url = new URL(`https://cogsend.example.com${path}`);
@@ -71,7 +87,7 @@ describe('internal api authorization', () => {
 			event: {
 				url,
 				request: new Request(url, {
-					method: 'POST',
+					method,
 					headers: bearer ? { Authorization: `Bearer ${bearer}` } : {}
 				}),
 				cookies: {
@@ -97,7 +113,7 @@ describe('internal api authorization', () => {
 				},
 				fetch: async () => new Response('ok'),
 				params: {},
-				route: { id: path },
+				route: { id: routeId },
 				setHeaders: {}
 			},
 			// The hook is what we are testing: reaching this means the request was
@@ -109,6 +125,25 @@ describe('internal api authorization', () => {
 		} as never);
 		return { bypassed, status: response.status, body: await response.text() };
 	}
+
+	it('limits a schedule key to approval reads and approved schedule requests', async () => {
+		const draft = '/api/drafts/example';
+		const route = '/api/drafts/[id]';
+		expect(await request(draft + '?view=approval', scheduleKey, 'GET', route)).toMatchObject({
+			status: 200,
+			bypassed: true
+		});
+		expect(
+			await request(draft + '/schedule', scheduleKey, 'POST', route + '/schedule')
+		).toMatchObject({ status: 200, bypassed: true });
+		expect(await request(draft, scheduleKey, 'GET', route)).toMatchObject({
+			status: 403,
+			bypassed: false
+		});
+		expect(
+			await request(draft + '/publish', scheduleKey, 'POST', route + '/publish')
+		).toMatchObject({ status: 403, bypassed: false });
+	});
 
 	it('lets the Settings token reach the tick', async () => {
 		const result = await request('/api/internal/tick', tickToken);

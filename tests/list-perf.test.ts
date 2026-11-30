@@ -197,6 +197,7 @@ describe('list endpoint query budgets', () => {
 		reset();
 		const target = (await draftGET({
 			params: { id: firstDraftId },
+			url: new URL('https://fleet.example/api/drafts/example'),
 			locals: localsFor(userId)
 		} as never)) as Response;
 		expect(target.status).toBe(200);

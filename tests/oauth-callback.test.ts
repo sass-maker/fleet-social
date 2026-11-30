@@ -70,7 +70,20 @@ describe('linkedin oauth callback', () => {
 		});
 	}
 
-	it('creates the connection for a bound state', async () => {
+	it('creates the connection for a bound state despite malformed legacy metadata', async () => {
+		const legacyId = newId();
+		const now = new Date();
+		await db.insert(connections).values({
+			id: legacyId,
+			userId,
+			platform: 'linkedin',
+			handle: '@legacy',
+			credentialsEncrypted: '{}',
+			metaJson: '{bad json',
+			status: 'active',
+			createdAt: now,
+			updatedAt: now
+		});
 		const pendingId = await seedPending();
 		const state = await bindOAuthState({
 			secret: TEST_ENV.AUTH_SECRET!,
@@ -92,8 +105,8 @@ describe('linkedin oauth callback', () => {
 		expect(out.location).toContain('/accounts');
 		expect(out.location).toContain('connected=linkedin');
 		const rows = await db.select().from(connections).where(eq(connections.userId, userId));
-		expect(rows).toHaveLength(1);
-		expect(rows[0].platform).toBe('linkedin');
+		expect(rows).toHaveLength(2);
+		expect(rows.find((row) => row.id !== legacyId)?.metaJson).toContain('li-sub-1');
 	});
 
 	it('rejects a state bound to another session', async () => {

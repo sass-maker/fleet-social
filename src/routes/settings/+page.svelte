@@ -148,7 +148,7 @@
 	let keyRevealed = $state<string | null>(null);
 	let keyCopied = $state(false);
 	let keyConfirm: 'rotate' | 'revoke' | null = $state(null);
-	let keyScope = $state<'intake' | 'full'>('intake');
+	let keyScope = $state<'intake' | 'schedule' | 'full'>('intake');
 	let keyJustRotated = $state(false);
 	// The form stays disabled until the first load resolves: applying slow
 	// fetch results over user edits (and then saving them) would silently
@@ -543,7 +543,7 @@
 			const res = await fetch('/api/key', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ scopes: keyScope === 'intake' ? ['intake'] : ['read', 'write'] })
+				body: JSON.stringify({ scopes: keyScope === 'full' ? ['read', 'write'] : [keyScope] })
 			});
 			const payload = await res.json();
 			if (!res.ok) throw new Error(payload.error || 'Could not create key');
@@ -978,8 +978,8 @@
 			<h2 class="mb-2 text-[17px] font-extrabold tracking-tight text-foreground">API access</h2>
 			<p class="mb-6 max-w-md text-[13px] leading-relaxed font-medium text-stone-500">
 				Choose draft intake for Fleet product feeds. That key can submit project-attributed drafts
-				but cannot review or publish them. A full key can manage posts. Generating a replacement
-				revokes the current key. See the
+				but cannot review or publish them. A scheduling key can queue a draft after you approve it.
+				A full key can manage posts. Generating a replacement revokes the current key. See the
 				<a
 					href="/api"
 					class="font-bold text-foreground underline underline-offset-2 hover:text-stone-700"
@@ -994,6 +994,7 @@
 						class="rounded-xl border border-stone-200 bg-card px-3 py-2 text-sm text-foreground"
 					>
 						<option value="intake">Fleet draft intake only</option>
+						<option value="schedule">Approved scheduling only</option>
 						<option value="full">Full API access</option>
 					</select>
 				</label>
@@ -1053,7 +1054,9 @@
 								? 'Draft intake only'
 								: (keyActive.scopes ?? ['read', 'write']).includes('write')
 									? 'Read + write'
-									: 'Read-only'}
+									: keyActive.scopes?.includes('schedule')
+										? 'Approved scheduling only'
+										: 'Read-only'}
 						</p>
 					</div>
 				</div>

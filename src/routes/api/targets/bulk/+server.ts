@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, lte, or } from 'drizzle-orm';
+import { and, eq, exists, inArray, isNotNull, isNull, lte, or } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 import { STALE_CLAIM_MS } from '$lib/domain/due-jobs';
 import {
@@ -6,13 +6,17 @@ import {
 	normalizeConnectionIds,
 	runAtError
 } from '$lib/domain/request-limits';
-import { chunkIds, first } from '$lib/server/db/client';
-import { connections, drafts, publishTargets } from '$lib/server/db/schema';
+import { batchQueries, chunkIds, first } from '$lib/server/db/client';
+import { connections, drafts, publishAttempts, publishTargets } from '$lib/server/db/schema';
 import { fail, handleError, ok } from '$lib/server/http';
-import { PUBLISH_RESERVE_CALLS, publishTarget, refreshDraftStatus } from '$lib/server/publish';
+import { PUBLISH_RESERVE_CALLS, publishTarget, refreshDraftStatuses } from '$lib/server/publish';
 import { refuseInFlightOrPublished } from '$lib/server/publish-plan';
 import { requireScope, requireUser } from '$lib/server/require';
-import { approvalProblem } from '$lib/server/draft-approval';
+import {
+	approvalSnapshots,
+	approvalSnapshotProblem,
+	manualResumeRevision
+} from '$lib/server/draft-approval';
 
 type BulkOp = 'cancel' | 'retry' | 'reschedule';
 
@@ -83,6 +87,23 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 		}
 
 		const staleBefore = new Date(now.getTime() - STALE_CLAIM_MS);
+		const reviews = op === 'cancel' ? new Map() : await approvalSnapshots(locals.db, draftIds);
+		const attemptedTargetIds = new Set(
+			found.filter((target) => target.attemptCount > 0).map((t) => t.id)
+		);
+		if (op !== 'cancel') {
+			const rows = await locals.db
+				.select({ targetId: publishAttempts.publishTargetId })
+				.from(publishAttempts)
+				.where(inArray(publishAttempts.publishTargetId, ids));
+			for (const row of rows) attemptedTargetIds.add(row.targetId);
+		}
+		const queuedWrites: {
+			id: string;
+			draftId: string;
+			status: 'cancelled' | 'scheduled';
+			query: unknown;
+		}[] = [];
 		// Retries publish inline, one after another, inside this request's call
 		// budget (see $lib/server/budget). Once one is left for the scheduler,
 		// the rest are only reset to "publish now" and the next tick sends them.
@@ -103,12 +124,24 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 				});
 				continue;
 			}
+			if (op === 'retry' && (target.status === 'published' || target.remotePostId)) {
+				results.push({ id, ok: true, status: 'published' });
+				continue;
+			}
+			let approvalRevision: string | null = null;
 			if (op !== 'cancel') {
-				const reviewProblem = await approvalProblem(
-					locals.db,
-					target.draftId,
+				const review = reviews.get(target.draftId) ?? null;
+				const resume = manualResumeRevision(review, target, attemptedTargetIds.has(target.id));
+				if (resume.error) {
+					results.push({ id, ok: false, error: resume.error });
+					continue;
+				}
+				approvalRevision = resume.revision;
+				const reviewProblem = approvalSnapshotProblem(
+					review,
 					[target.connectionId],
-					'subset'
+					'subset',
+					target.approvalRevision
 				);
 				if (reviewProblem) {
 					results.push({ id, ok: false, error: reviewProblem });
@@ -129,7 +162,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 					results.push({ id, ok: false, error: blocked });
 					continue;
 				}
-				const [updated] = await locals.db
+				const query = locals.db
 					.update(publishTargets)
 					.set({ status: 'cancelled', jobId: null, scheduledFor: null, updatedAt: now })
 					.where(
@@ -145,18 +178,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 						)
 					)
 					.returning({ id: publishTargets.id });
-				if (!updated) {
-					const latest = await first(
-						locals.db.select().from(publishTargets).where(eq(publishTargets.id, id))
-					);
-					if (latest?.status === 'cancelled') results.push({ id, ok: true, status: 'cancelled' });
-					else if (latest?.remotePostId || latest?.status === 'published')
-						results.push({ id, ok: false, error: 'Already published' });
-					else results.push({ id, ok: false, error: 'Already publishing' });
-					continue;
-				}
-				touchedDrafts.add(target.draftId);
-				results.push({ id, ok: true, status: 'cancelled' });
+				queuedWrites.push({ id, draftId: target.draftId, status: 'cancelled', query });
 			} else if (op === 'reschedule') {
 				const blocked = refuseInFlightOrPublished(target, now);
 				if (blocked) {
@@ -176,7 +198,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 					results.push({ id, ok: false, error: 'Account needs reconnect' });
 					continue;
 				}
-				const [updated] = await locals.db
+				const query = locals.db
 					.update(publishTargets)
 					.set({
 						status: 'scheduled',
@@ -184,12 +206,28 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 						errorMessage: null,
 						jobId: null,
 						attemptCount: 0,
+						approvalRevision,
 						updatedAt: now
 					})
 					.where(
 						and(
 							eq(publishTargets.id, id),
 							isNull(publishTargets.remotePostId),
+							target.approvalRevision
+								? eq(publishTargets.approvalRevision, target.approvalRevision)
+								: isNull(publishTargets.approvalRevision),
+							exists(
+								locals.db
+									.select({ id: drafts.id })
+									.from(drafts)
+									.where(
+										and(
+											eq(drafts.id, target.draftId),
+											eq(drafts.approvalHash, approvalRevision as string),
+											isNotNull(drafts.approvedAt)
+										)
+									)
+							),
 							or(
 								inArray(publishTargets.status, ['pending', 'scheduled', 'failed']),
 								and(
@@ -200,16 +238,7 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 						)
 					)
 					.returning({ id: publishTargets.id });
-				if (!updated) {
-					const latest = await first(
-						locals.db.select().from(publishTargets).where(eq(publishTargets.id, id))
-					);
-					if (latest?.remotePostId) results.push({ id, ok: false, error: 'Already published' });
-					else results.push({ id, ok: false, error: 'Already publishing' });
-					continue;
-				}
-				touchedDrafts.add(target.draftId);
-				results.push({ id, ok: true, status: 'scheduled' });
+				queuedWrites.push({ id, draftId: target.draftId, status: 'scheduled', query });
 			} else {
 				// retry: reset then publish inline, exactly like the single route.
 				if (target.remotePostId) {
@@ -242,12 +271,28 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 						errorMessage: null,
 						jobId: null,
 						attemptCount: 0,
+						approvalRevision,
 						updatedAt: now
 					})
 					.where(
 						and(
 							eq(publishTargets.id, id),
 							isNull(publishTargets.remotePostId),
+							target.approvalRevision
+								? eq(publishTargets.approvalRevision, target.approvalRevision)
+								: isNull(publishTargets.approvalRevision),
+							exists(
+								locals.db
+									.select({ id: drafts.id })
+									.from(drafts)
+									.where(
+										and(
+											eq(drafts.id, target.draftId),
+											eq(drafts.approvalHash, approvalRevision as string),
+											isNotNull(drafts.approvedAt)
+										)
+									)
+							),
 							or(
 								inArray(publishTargets.status, ['pending', 'scheduled', 'failed', 'cancelled']),
 								and(
@@ -293,9 +338,57 @@ export const POST: RequestHandler = async ({ request, locals, platform }) => {
 			}
 		}
 
-		for (const draftId of touchedDrafts) {
-			await refreshDraftStatus(locals.db, draftId);
+		if (queuedWrites.length) {
+			const outcomes = await batchQueries(
+				locals.db,
+				queuedWrites.map((write) => write.query)
+			);
+			const failedWrites: typeof queuedWrites = [];
+			for (const [index, write] of queuedWrites.entries()) {
+				const updated = outcomes[index] as Array<{ id: string }>;
+				if (updated?.length) {
+					touchedDrafts.add(write.draftId);
+					results.push({ id: write.id, ok: true, status: write.status });
+				} else {
+					failedWrites.push(write);
+				}
+			}
+			if (failedWrites.length) {
+				const current = await locals.db
+					.select()
+					.from(publishTargets)
+					.where(
+						inArray(
+							publishTargets.id,
+							failedWrites.map((write) => write.id)
+						)
+					);
+				const currentById = new Map(current.map((target) => [target.id, target]));
+				for (const write of failedWrites) {
+					const latest = currentById.get(write.id);
+					if (write.status === 'cancelled' && latest?.status === 'cancelled') {
+						results.push({ id: write.id, ok: true, status: 'cancelled' });
+					} else if (latest?.remotePostId || latest?.status === 'published') {
+						results.push({ id: write.id, ok: false, error: 'Already published' });
+					} else if (latest?.status === 'publishing') {
+						results.push({ id: write.id, ok: false, error: 'Already publishing' });
+					} else {
+						results.push({
+							id: write.id,
+							ok: false,
+							error: 'Approval or delivery state changed. Review before trying again.'
+						});
+					}
+				}
+			}
 		}
+		await refreshDraftStatuses(locals.db, [...touchedDrafts]);
+		const resultOrder = new Map(ids.map((id, index) => [id, index]));
+		results.sort(
+			(a, b) =>
+				(resultOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
+				(resultOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER)
+		);
 		const failed = results.filter((r) => !r.ok);
 		return ok({ results, failed });
 	} catch (err) {

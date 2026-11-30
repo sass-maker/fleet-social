@@ -43,7 +43,12 @@ import {
 } from './providers';
 import { providerFetch } from './providers/timed-fetch';
 import { countingFetch, type SubrequestBudget } from './budget';
-import { approvalProblem } from './draft-approval';
+import {
+	approvalSnapshot,
+	approvalSnapshotProblem,
+	approvedProviderIdentity,
+	approvedRevision
+} from './draft-approval';
 import { hasCurrentYouTubeConsent } from './youtube-consent';
 
 /** Scheduler stops auto-retrying a target after this many claims; manual retry stays available. */
@@ -97,10 +102,19 @@ export function isAuthFailure(err: unknown, message: string): boolean {
  * unclassified 500 stays retryable exactly as before).
  */
 export function isFailureRetryable(err: unknown, message: string): boolean {
+	if (err instanceof PublishApprovalError) return false;
 	const classified = classifyProviderError(err);
 	if (classified.code) return classified.retryable === true;
 	return isRetryableError(message);
 }
+
+class PublishApprovalError extends Error {}
+
+type PublishApprovalContext = {
+	draftId: string;
+	approvalRevision: string;
+	approvalFingerprint: string;
+};
 
 /**
  * Retryable failures stay claimable — the target is rescheduled with backoff
@@ -125,8 +139,18 @@ export async function buildNormalizedPost(
 	if (!draft) throw new Error('Draft not found');
 	const variants = await db.select().from(draftVariants).where(eq(draftVariants.draftId, draftId));
 	const media = await db.select().from(draftMedia).where(eq(draftMedia.draftId, draftId));
-	media.sort((a, b) => a.sortOrder - b.sortOrder);
+	return normalizeDraftContent(draft, variants, media, platform);
+}
 
+function normalizeDraftContent(
+	draft: typeof drafts.$inferSelect,
+	variants: (typeof draftVariants.$inferSelect)[],
+	attachments: (typeof draftMedia.$inferSelect)[],
+	platform: string
+): NormalizedPost {
+	const media = [...attachments].sort(
+		(a, b) => a.sortOrder - b.sortOrder || a.storageKey.localeCompare(b.storageKey)
+	);
 	const variant = variants.find((v) => v.platform === platform);
 	const body = variant?.body ?? draft.baseBody;
 	const videoTitle = platform === 'youtube' ? { title: draft.title ?? undefined } : {};
@@ -426,8 +450,19 @@ export async function publishTarget(
 			};
 		}
 	}
-	const reviewProblem = await approvalProblem(db, target.draftId, [target.connectionId], 'subset');
-	if (reviewProblem) {
+	const sameRevision = target.approvalRevision
+		? eq(publishTargets.approvalRevision, target.approvalRevision)
+		: isNull(publishTargets.approvalRevision);
+	const review = await approvalSnapshot(db, target.draftId);
+	const reviewRevision = approvedRevision(review);
+	const problemAtClaim = approvalSnapshotProblem(
+		review,
+		[target.connectionId],
+		'subset',
+		target.approvalRevision
+	);
+	if (problemAtClaim || !review || !reviewRevision) {
+		const reviewProblem = problemAtClaim ?? 'Review and approve this saved draft before publishing';
 		const parked = await db
 			.update(publishTargets)
 			.set({ status: 'failed', errorMessage: reviewProblem, jobId: null, updatedAt: now })
@@ -435,6 +470,8 @@ export async function publishTarget(
 				and(
 					eq(publishTargets.id, targetId),
 					isNull(publishTargets.remotePostId),
+					sameRevision,
+					eq(publishTargets.attemptCount, target.attemptCount),
 					inArray(publishTargets.status, ['pending', 'scheduled', 'failed'])
 				)
 			)
@@ -446,6 +483,11 @@ export async function publishTarget(
 			skipped: true
 		};
 	}
+	const checkedApproval = {
+		draftId: target.draftId,
+		approvalRevision: reviewRevision,
+		approvalFingerprint: review.hash
+	};
 
 	// Fail fast when the stored credential cannot possibly work (expired
 	// token with no refresh path): mark the connection expired and park the
@@ -467,26 +509,25 @@ export async function publishTarget(
 				)
 			);
 			if (reason) {
-				await db
-					.update(connections)
-					.set({ status: 'expired', updatedAt: now })
-					.where(eq(connections.id, preConn.id));
-				const parked = await db
-					.update(publishTargets)
-					.set({ status: 'failed', errorMessage: reason, jobId: null, updatedAt: now })
-					.where(
-						and(
-							eq(publishTargets.id, targetId),
-							isNull(publishTargets.remotePostId),
-							inArray(publishTargets.status, ['pending', 'failed'])
+				const expired = await setConnectionStatusIfCurrent(db, preConn, 'expired', now);
+				if (expired) {
+					const parked = await db
+						.update(publishTargets)
+						.set({ status: 'failed', errorMessage: reason, jobId: null, updatedAt: now })
+						.where(
+							and(
+								eq(publishTargets.id, targetId),
+								isNull(publishTargets.remotePostId),
+								inArray(publishTargets.status, ['pending', 'failed'])
+							)
 						)
-					)
-					.returning({ id: publishTargets.id });
-				// A concurrent claim may have moved the row (publishing /
-				// published): only short-circuit when we actually parked it.
-				if (parked.length) {
-					await refreshDraftStatus(db, target.draftId);
-					return { status: 'failed', error: reason };
+						.returning({ id: publishTargets.id });
+					// A concurrent claim may have moved the row (publishing /
+					// published): only short-circuit when we actually parked it.
+					if (parked.length) {
+						await refreshDraftStatus(db, target.draftId);
+						return { status: 'failed', error: reason };
+					}
 				}
 			}
 		}
@@ -496,19 +537,21 @@ export async function publishTarget(
 	}
 
 	// Built before the claim when there is a budget to check it against, so a
-	// target that would not fit is left exactly as it was. Reused below.
-	let prebuilt: NormalizedPost | null = null;
+	// target that would not fit is left exactly as it was.
 	if (options.budget && !options.mustTry && knownPlatform) {
 		try {
-			prebuilt = await buildNormalizedPost(db, target.draftId, knownPlatform);
+			const prebuilt = normalizeDraftContent(
+				review.draft,
+				review.variants,
+				review.media,
+				knownPlatform
+			);
 			const needed = publishCallEstimate(knownPlatform, prebuilt) + PUBLISH_RESERVE_CALLS;
 			if (options.budget.remaining < needed) {
 				return { status: target.status, skipped: true, deferred: true };
 			}
 		} catch {
-			// Nothing to estimate from (a missing draft): the normal path
-			// below reports that properly.
-			prebuilt = null;
+			// Invalid draft content is reported by the normal publish path.
 		}
 	}
 
@@ -525,6 +568,7 @@ export async function publishTarget(
 			and(
 				eq(publishTargets.id, targetId),
 				eq(publishTargets.attemptCount, target.attemptCount),
+				sameRevision,
 				or(
 					inArray(publishTargets.status, ['pending', 'failed']),
 					and(eq(publishTargets.status, 'scheduled'), lte(publishTargets.scheduledFor, now)),
@@ -569,6 +613,7 @@ export async function publishTarget(
 	});
 	let youtubeUploadStateEnc: string | null = null;
 	let instagramUploadStateEnc: string | null = null;
+	let authSnapshot = conn;
 
 	// Segment-level checkpoint: a Worker abort mid-thread leaves the target
 	// claimed with no attempt summary, and the stale-claim reclaim would then
@@ -634,7 +679,22 @@ export async function publishTarget(
 		);
 		const meta = parseJson<{ maxCharacters?: number; handle?: string }>(conn.metaJson, {});
 		const provider = getProvider(conn.platform as PlatformId);
-		const baseContent = prebuilt ?? (await buildNormalizedPost(db, target.draftId, conn.platform));
+		const approved = await approvalSnapshot(db, target.draftId);
+		const problem = approvalSnapshotProblem(approved, [conn.id], 'subset', reviewRevision);
+		if (!approved || problem || approved.hash !== review.hash) {
+			throw new PublishApprovalError(
+				problem ?? 'The draft or its destination changed before publishing'
+			);
+		}
+		if (conn.userId !== approved.draft.userId || conn.status === 'disconnected') {
+			throw new PublishApprovalError('The approved destination is no longer connected');
+		}
+		const baseContent = normalizeDraftContent(
+			approved.draft,
+			approved.variants,
+			approved.media,
+			conn.platform
+		);
 		const content =
 			conn.platform === 'youtube' || conn.platform === 'instagram'
 				? baseContent
@@ -659,25 +719,31 @@ export async function publishTarget(
 		const baseFetch = options.fetchImpl ?? providerFetch;
 		const fetchImpl = options.budget ? countingFetch(baseFetch, options.budget) : baseFetch;
 		let workingCreds = creds;
+		let effectiveConn = conn;
+		let effectiveMeta: typeof meta = meta;
+		let credentialCiphertext = conn.credentialsEncrypted;
 		if (provider.refreshIfNeeded) {
-			workingCreds = await refreshWithStoredRetry(
-				db,
-				env,
-				conn.id,
-				conn.credentialsEncrypted,
-				creds,
-				(c) => provider.refreshIfNeeded!(c, fetchImpl)
+			const refreshed = await refreshWithStoredRetry(db, env, conn, creds, (c) =>
+				provider.refreshIfNeeded!(c, fetchImpl)
 			);
-			// Most publishes refresh nothing; writing the same credentials back
-			// would spend a call of the request's budget for no change.
+			workingCreds = refreshed.credentials;
+			effectiveConn = refreshed.sourceConnection;
+			effectiveMeta = parseJson<typeof meta>(effectiveConn.metaJson, {});
+			credentialCiphertext = effectiveConn.credentialsEncrypted;
 			if (JSON.stringify(workingCreds) !== JSON.stringify(creds)) {
-				await db
-					.update(connections)
-					.set({
-						credentialsEncrypted: await encryptJson(workingCreds, env.APP_ENCRYPTION_KEY),
-						updatedAt: new Date()
-					})
-					.where(eq(connections.id, conn.id));
+				const saved = await persistCredentialsIfCurrent(
+					db,
+					env,
+					checkedApproval,
+					effectiveConn,
+					credentialCiphertext,
+					workingCreds
+				);
+				workingCreds = saved.credentials;
+				effectiveConn = saved.connection;
+				authSnapshot = saved.connection;
+				effectiveMeta = parseJson<typeof meta>(saved.connection.metaJson, {});
+				credentialCiphertext = saved.connection.credentialsEncrypted;
 			}
 		}
 
@@ -686,29 +752,83 @@ export async function publishTarget(
 		// correction permanent instead of re-deriving it on every retry, and
 		// proves the token works — so a stale `expired` flag clears too.
 		if (provider.alignCredentials) {
-			const aligned = await provider.alignCredentials(workingCreds, meta, fetchImpl);
+			const aligned = await provider.alignCredentials(workingCreds, effectiveMeta, fetchImpl);
 			if (aligned) {
-				workingCreds = aligned;
-				await db
-					.update(connections)
-					.set({
-						credentialsEncrypted: await encryptJson(aligned, env.APP_ENCRYPTION_KEY),
-						status: 'active',
-						updatedAt: new Date()
-					})
-					.where(eq(connections.id, conn.id));
+				const saved = await persistCredentialsIfCurrent(
+					db,
+					env,
+					checkedApproval,
+					effectiveConn,
+					credentialCiphertext,
+					aligned,
+					true
+				);
+				workingCreds = saved.credentials;
+				effectiveConn = saved.connection;
+				authSnapshot = saved.connection;
+				effectiveMeta = parseJson<typeof meta>(saved.connection.metaJson, {});
+				credentialCiphertext = saved.connection.credentialsEncrypted;
+			}
+		}
+
+		{
+			// Refresh and alignment are network calls. A reconnect can replace the
+			// row behind this target while either is in flight, so re-read both the
+			// approval and connection immediately before handing credentials to a
+			// publishing provider.
+			const [latestConnection, latestApproval] = await Promise.all([
+				first(db.select().from(connections).where(eq(connections.id, conn.id))),
+				approvalSnapshot(db, target.draftId)
+			]);
+			const latestProblem = approvalSnapshotProblem(
+				latestApproval,
+				[conn.id],
+				'subset',
+				reviewRevision
+			);
+			if (latestProblem || latestApproval?.hash !== review.hash) {
+				throw new PublishApprovalError(
+					latestProblem ?? 'The draft or its destination changed before publishing'
+				);
+			}
+			if (
+				!latestConnection ||
+				latestConnection.userId !== conn.userId ||
+				latestConnection.platform !== conn.platform ||
+				latestConnection.status === 'disconnected'
+			) {
+				throw new PublishApprovalError('The approved destination is no longer connected');
+			}
+			if (latestConnection.credentialsEncrypted !== credentialCiphertext) {
+				workingCreds = await decryptJson<ConnectionCredentials>(
+					latestConnection.credentialsEncrypted,
+					env.APP_ENCRYPTION_KEY
+				);
+				await assertApprovedCredentials(db, checkedApproval, latestConnection, workingCreds);
+				effectiveConn = latestConnection;
+				authSnapshot = latestConnection;
+				effectiveMeta = parseJson<typeof meta>(latestConnection.metaJson, {});
+			}
+			const providerIdentity = approvedProviderIdentity(latestApproval, conn.id);
+			const credentialIdentity = connectionCredentialIdentity(conn.platform, workingCreds);
+			if (providerIdentity && credentialIdentity !== providerIdentity) {
+				throw new PublishApprovalError(
+					'The approved provider account changed. Review the draft before publishing'
+				);
 			}
 		}
 
 		const resumeFrom = await lastPartialResume(db, targetId);
 		const videoDraft =
 			conn.platform === 'youtube' || conn.platform === 'instagram'
-				? await first(
-						db
-							.select({ approvalHash: drafts.approvalHash })
-							.from(drafts)
-							.where(eq(drafts.id, target.draftId))
-					)
+				? target.approvalRevision
+					? { approvalHash: target.approvalRevision }
+					: await first(
+							db
+								.select({ approvalHash: drafts.approvalHash })
+								.from(drafts)
+								.where(eq(drafts.id, target.draftId))
+						)
 				: null;
 		if (
 			(conn.platform === 'youtube' || conn.platform === 'instagram') &&
@@ -743,7 +863,10 @@ export async function publishTarget(
 			result = await provider.publish(
 				content,
 				workingCreds,
-				{ maxCharacters: meta.maxCharacters, handle: conn.handle || undefined },
+				{
+					maxCharacters: effectiveMeta.maxCharacters,
+					handle: effectiveMeta.handle || effectiveConn.handle || undefined
+				},
 				fetchImpl,
 				{
 					resume: resumeFrom ?? undefined,
@@ -837,21 +960,19 @@ export async function publishTarget(
 		// this credential works. Clear a stale `expired`/`error` flag so the
 		// account does not stay stuck behind a manual reconnect.
 		if (conn.status !== 'active') {
-			await db
-				.update(connections)
-				.set({ status: 'active', updatedAt: now })
-				.where(eq(connections.id, conn.id));
+			await setConnectionStatusIfCurrent(db, authSnapshot, 'active', now);
 		}
 
 		await refreshDraftStatus(db, target.draftId);
 		return { status: 'published', remotePostId: result.remotePostId };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
+		const rejectedSnapshot =
+			err instanceof Error && 'sourceConnection' in err
+				? (err as Error & { sourceConnection: typeof connections.$inferSelect }).sourceConnection
+				: authSnapshot;
 		if (isAuthFailure(err, message)) {
-			await db
-				.update(connections)
-				.set({ status: 'expired', updatedAt: new Date() })
-				.where(eq(connections.id, target.connectionId));
+			await setConnectionStatusIfCurrent(db, rejectedSnapshot, 'expired', new Date());
 		}
 		const partial = err instanceof PublishPartialError ? err : null;
 		const errorDetail = err instanceof ProviderError ? (err.detail ?? null) : null;
@@ -894,6 +1015,130 @@ export async function publishTarget(
 	}
 }
 
+async function assertApprovedCredentials(
+	db: AppDb,
+	target: PublishApprovalContext,
+	connection: typeof connections.$inferSelect,
+	credentials: ConnectionCredentials
+) {
+	const snapshot = await approvalSnapshot(db, target.draftId);
+	const problem = approvalSnapshotProblem(
+		snapshot,
+		[connection.id],
+		'subset',
+		target.approvalRevision
+	);
+	if (problem || snapshot?.hash !== target.approvalFingerprint) {
+		throw new PublishApprovalError(
+			problem ?? 'The draft or its destination changed before publishing'
+		);
+	}
+	if (connection.status === 'disconnected') {
+		throw new PublishApprovalError(
+			'The approved destination is no longer connected (identity check)'
+		);
+	}
+	const identity = approvedProviderIdentity(snapshot, connection.id);
+	if (identity && connectionCredentialIdentity(connection.platform, credentials) !== identity) {
+		throw new PublishApprovalError(
+			'The approved provider account changed. Review the draft before publishing'
+		);
+	}
+}
+
+export async function persistCredentialsIfCurrent(
+	db: AppDb,
+	env: AppEnv,
+	target: PublishApprovalContext,
+	connection: typeof connections.$inferSelect,
+	expectedCiphertext: string,
+	credentials: ConnectionCredentials,
+	reactivate = false
+): Promise<{ connection: typeof connections.$inferSelect; credentials: ConnectionCredentials }> {
+	await assertApprovedCredentials(db, target, connection, credentials);
+	const encrypted = await encryptJson(credentials, env.APP_ENCRYPTION_KEY);
+	const saved = await db
+		.update(connections)
+		.set({
+			credentialsEncrypted: encrypted,
+			...(reactivate ? { status: 'active' } : {}),
+			updatedAt: new Date()
+		})
+		.where(
+			and(
+				eq(connections.id, connection.id),
+				eq(connections.userId, connection.userId),
+				eq(connections.credentialsEncrypted, expectedCiphertext),
+				eq(connections.metaJson, connection.metaJson)
+			)
+		)
+		.returning();
+	if (saved[0]) return { connection: saved[0], credentials };
+
+	// A reconnect won the compare-and-swap. Never write the stale refresh over
+	// it; adopt the current row only when it still matches this approval.
+	const latest = await first(
+		db.select().from(connections).where(eq(connections.id, connection.id))
+	);
+	if (!latest)
+		throw new Error('The approved destination is no longer connected (reconnect row missing)');
+	if (reactivate && latest.status === 'disconnected') {
+		throw new Error('The approved destination is no longer connected (account disconnected)');
+	}
+	const latestCredentials = await decryptJson<ConnectionCredentials>(
+		latest.credentialsEncrypted,
+		env.APP_ENCRYPTION_KEY
+	);
+	await assertApprovedCredentials(db, target, latest, latestCredentials);
+	return { connection: latest, credentials: latestCredentials };
+}
+
+async function setConnectionStatusIfCurrent(
+	db: AppDb,
+	connection: typeof connections.$inferSelect,
+	status: string,
+	now: Date
+): Promise<boolean> {
+	const updated = await db
+		.update(connections)
+		.set({ status, updatedAt: now })
+		.where(
+			and(
+				eq(connections.id, connection.id),
+				eq(connections.userId, connection.userId),
+				eq(connections.credentialsEncrypted, connection.credentialsEncrypted),
+				eq(connections.metaJson, connection.metaJson),
+				eq(connections.status, connection.status),
+				eq(connections.updatedAt, connection.updatedAt)
+			)
+		)
+		.returning({ id: connections.id });
+	return updated.length > 0;
+}
+
+function connectionCredentialIdentity(
+	platform: string,
+	creds: ConnectionCredentials
+): string | null {
+	const value =
+		platform === 'instagram'
+			? creds.instagramUserId
+			: platform === 'threads'
+				? creds.threadsUserId
+				: platform === 'youtube'
+					? creds.youtubeChannelId
+					: platform === 'linkedin'
+						? creds.personUrn
+						: platform === 'x'
+							? creds.xUserId
+							: platform === 'bluesky'
+								? creds.did
+								: platform === 'mastodon'
+									? creds.mastodonAccountId
+									: undefined;
+	return typeof value === 'string' && value ? value : null;
+}
+
 /**
  * Refresh a credential, tolerating a refresh another publish just did.
  *
@@ -904,28 +1149,44 @@ export async function publishTarget(
  * race into a success instead of an "expired" account. A refusal with nothing
  * newer stored is a real one and propagates.
  */
-async function refreshWithStoredRetry(
+export async function refreshWithStoredRetry(
 	db: AppDb,
 	env: AppEnv,
-	connectionId: string,
-	readCiphertext: string,
+	connection: typeof connections.$inferSelect,
 	creds: ConnectionCredentials,
 	refresh: (creds: ConnectionCredentials) => Promise<ConnectionCredentials>
-): Promise<ConnectionCredentials> {
+): Promise<{
+	credentials: ConnectionCredentials;
+	sourceConnection: typeof connections.$inferSelect;
+}> {
 	try {
-		return await refresh(creds);
+		return { credentials: await refresh(creds), sourceConnection: connection };
 	} catch (err) {
 		if (classifyProviderError(err).code !== 'auth') throw err;
 		const latest = await first(
-			db
-				.select({ credentialsEncrypted: connections.credentialsEncrypted })
-				.from(connections)
-				.where(eq(connections.id, connectionId))
+			db.select().from(connections).where(eq(connections.id, connection.id))
 		);
-		if (!latest?.credentialsEncrypted || latest.credentialsEncrypted === readCiphertext) throw err;
-		return refresh(
-			await decryptJson<ConnectionCredentials>(latest.credentialsEncrypted, env.APP_ENCRYPTION_KEY)
-		);
+		if (
+			!latest?.credentialsEncrypted ||
+			latest.credentialsEncrypted === connection.credentialsEncrypted
+		)
+			throw err;
+		try {
+			return {
+				credentials: await refresh(
+					await decryptJson<ConnectionCredentials>(
+						latest.credentialsEncrypted,
+						env.APP_ENCRYPTION_KEY
+					)
+				),
+				sourceConnection: latest
+			};
+		} catch (retryError) {
+			if (retryError instanceof Error) {
+				Object.defineProperty(retryError, 'sourceConnection', { value: latest });
+			}
+			throw retryError;
+		}
 	}
 }
 

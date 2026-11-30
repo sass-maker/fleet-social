@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { connections, users } from '$lib/server/db/schema';
 import { newId, type AppDb } from '$lib/server/db/client';
 import { TEST_ENV, createTestDb } from '$lib/server/db/test';
-import { encryptJson } from '$lib/server/crypto';
+import { decryptJson, encryptJson } from '$lib/server/crypto';
 import { POST as verifyPOST } from '../src/routes/api/connections/[id]/verify/+server';
 
 /**
@@ -144,6 +144,118 @@ describe('POST /api/connections/[id]/verify — session only, gate before write'
 
 		expect(res.status).toBe(200);
 		expect((await statusOf(conn)).status).toBe('active');
+		vi.unstubAllGlobals();
+	});
+
+	it('reports a conflict when the account changes during provider verification', async () => {
+		const conn = await addConnection(ownerId, {
+			credentialsEncrypted: await encryptJson(
+				{ instanceUrl: 'https://mastodon.example', accessToken: 'old-token' },
+				TEST_ENV.APP_ENCRYPTION_KEY
+			)
+		});
+		const replacement = await encryptJson(
+			{ instanceUrl: 'https://mastodon.example', accessToken: 'replacement-token' },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () => {
+				await db
+					.update(connections)
+					.set({ credentialsEncrypted: replacement, status: 'expired', updatedAt: new Date() })
+					.where(eq(connections.id, conn));
+				return Response.json({ id: '1', username: 'me', display_name: 'Me' });
+			})
+		);
+
+		const res = await verify(conn);
+
+		expect(res.status).toBe(409);
+		expect(await statusOf(conn)).toMatchObject({
+			status: 'expired',
+			credentialsEncrypted: replacement
+		});
+		vi.unstubAllGlobals();
+	});
+
+	it.each([false, true])(
+		'syncs a verified Threads account id (missing metadata: %s)',
+		async (missingMetadata) => {
+			const conn = await addConnection(ownerId, {
+				platform: 'threads',
+				handle: '@owner',
+				credentialsEncrypted: await encryptJson(
+					{
+						accessToken: 'threads-token',
+						threadsUserId: 'old-id',
+						threadsUsername: 'owner',
+						expiresAt: Date.now() - 60_000
+					},
+					TEST_ENV.APP_ENCRYPTION_KEY
+				),
+				metaJson: missingMetadata
+					? '{}'
+					: JSON.stringify({ threadsUserId: 'old-id', maxCharacters: 500, keep: 'value' })
+			});
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (input: RequestInfo | URL) =>
+					String(input).includes('refresh_access_token')
+						? Response.json({ access_token: 'refreshed-token', expires_in: 5184000 })
+						: Response.json({ id: 'verified-id', username: 'owner', name: 'Owner' })
+				)
+			);
+
+			const res = await verify(conn);
+			expect(res.status).toBe(200);
+			const row = await statusOf(conn);
+			const metadata = JSON.parse(row.metaJson ?? '{}') as Record<string, unknown>;
+			expect(metadata).toMatchObject({
+				threadsUserId: 'verified-id',
+				...(!missingMetadata ? { maxCharacters: 500, keep: 'value' } : {})
+			});
+			const credentials = await decryptJson<{ threadsUserId?: string }>(
+				row.credentialsEncrypted,
+				TEST_ENV.APP_ENCRYPTION_KEY
+			);
+			expect(credentials.threadsUserId).toBe('verified-id');
+			vi.unstubAllGlobals();
+		}
+	);
+
+	it('does not expire replacement credentials after a delayed Threads refresh rejection', async () => {
+		const conn = await addConnection(ownerId, {
+			platform: 'threads',
+			credentialsEncrypted: await encryptJson(
+				{ accessToken: 'old-token', threadsUserId: 'same-account', expiresAt: Date.now() - 60_000 },
+				TEST_ENV.APP_ENCRYPTION_KEY
+			)
+		});
+		const replacement = await encryptJson(
+			{ accessToken: 'replacement-token', threadsUserId: 'same-account' },
+			TEST_ENV.APP_ENCRYPTION_KEY
+		);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL) => {
+				if (String(input).includes('refresh_access_token')) {
+					await db
+						.update(connections)
+						.set({ credentialsEncrypted: replacement, updatedAt: new Date() })
+						.where(eq(connections.id, conn));
+					return Response.json({ error: { message: 'expired' } }, { status: 401 });
+				}
+				return Response.json({ id: 'same-account', username: 'owner' });
+			})
+		);
+
+		const res = await verify(conn);
+		expect(res.status).toBe(409);
+		expect(await statusOf(conn)).toMatchObject({
+			status: 'active',
+			credentialsEncrypted: replacement
+		});
 		vi.unstubAllGlobals();
 	});
 });

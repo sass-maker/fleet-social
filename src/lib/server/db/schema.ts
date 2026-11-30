@@ -177,6 +177,7 @@ export const publishTargets = sqliteTable(
 		remotePostId: text('remote_post_id'),
 		remoteUrl: text('remote_url'),
 		errorMessage: text('error_message'),
+		approvalRevision: text('approval_revision'),
 		attemptCount: integer('attempt_count').notNull().default(0),
 		jobId: text('job_id'),
 		createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),

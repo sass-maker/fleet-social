@@ -1,5 +1,6 @@
 import type { BaseSQLiteDatabase } from 'drizzle-orm/sqlite-core';
 import { drizzle as drizzleD1 } from 'drizzle-orm/d1';
+import type { SQL } from 'drizzle-orm';
 import * as schema from './schema';
 
 export function createD1Db(d1: D1Database) {
@@ -7,16 +8,32 @@ export function createD1Db(d1: D1Database) {
 }
 
 /**
- * Run independent reads in a single database round trip (one D1 batch call in
- * prod, one libsql batch call in tests). Drizzle types batch results as
- * unknown[], so callers destructure and cast positionally. Reads only: a
- * failed statement fails the whole batch.
+ * Run independent statements in one database round trip (one D1 batch call in
+ * prod, one libsql batch call in tests). D1 applies the batch transactionally;
+ * callers can use conditional writes to report per-row conflicts. Drizzle
+ * types batch results as unknown[], so callers cast the positional results.
  */
 export async function batchQueries(db: AppDb, queries: unknown[]): Promise<unknown[]> {
 	const capable = db as unknown as { batch: (q: unknown[]) => Promise<unknown[]> };
 	// async so a driver that throws before returning a promise still rejects:
 	// callers attach .catch() and must not have the throw escape past it.
 	return capable.batch(queries);
+}
+
+/** Execute raw SQL with D1/libsql's transactional batch, preserving RETURNING rows. */
+export async function batchSql(db: AppDb, statements: SQL[]): Promise<unknown[]> {
+	const internal = db as unknown as {
+		dialect: { sqlToQuery: (statement: SQL) => { sql: string; params: unknown[] } };
+		$client: {
+			prepare?: (query: string) => { bind: (...values: unknown[]) => unknown };
+			batch: (statements: unknown[]) => Promise<unknown[]>;
+		};
+	};
+	const queries = statements.map((statement) => internal.dialect.sqlToQuery(statement));
+	const prepared = internal.$client.prepare
+		? queries.map((query) => internal.$client.prepare!(query.sql).bind(...query.params))
+		: queries.map((query) => [query.sql, query.params]);
+	return internal.$client.batch(prepared);
 }
 
 /** Async SQLite surface shared by D1 (prod) and libsql (tests). */

@@ -22,6 +22,8 @@ import {
 } from '$lib/server/publish';
 import type { AppDb } from '$lib/server/db/client';
 import { captureConsole, loggedLines } from './console-spy';
+import { approveTestTargets } from './fleet-approval';
+import { approvalSnapshot } from '$lib/server/draft-approval';
 import type { FetchLike } from '$lib/server/providers/types';
 import { approveTestTarget } from './fleet-approval';
 import { POST as reconcilePOST } from '../src/routes/api/targets/[id]/reconcile/+server';
@@ -189,6 +191,65 @@ describe('publishTarget integration', () => {
 			remotePostId: 'reconciled-post',
 			attemptCount: 2
 		});
+	});
+
+	it('requires reconciliation before retrying an unpinned checkpoint after a new approval', async () => {
+		const now = new Date();
+		const ownDraft = await extraDraft('checkpoint before edit');
+		await db
+			.update(drafts)
+			.set({ projectId: 'codevetter', selectedConnectionIds: JSON.stringify([connMasto]) })
+			.where(eq(drafts.id, ownDraft));
+		await approveTestTargets(db, ownDraft, [connMasto]);
+		const targetId = newId();
+		await db.insert(publishTargets).values({
+			id: targetId,
+			draftId: ownDraft,
+			connectionId: connMasto,
+			status: 'failed',
+			approvalRevision: null,
+			attemptCount: 1,
+			createdAt: now,
+			updatedAt: now
+		});
+		await db.insert(publishAttempts).values({
+			id: newId(),
+			publishTargetId: targetId,
+			startedAt: now,
+			finishedAt: now,
+			responseSummary: JSON.stringify({ segmentIds: ['old-thread-segment'], checkpoint: true })
+		});
+		await db.update(drafts).set({ baseBody: 'replacement content' }).where(eq(drafts.id, ownDraft));
+		await approveTestTargets(db, ownDraft, [connMasto]);
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: null })
+			.where(eq(publishTargets.id, targetId));
+		const response = await retryPOST({
+			params: { id: targetId },
+			locals: {
+				db,
+				env: TEST_ENV,
+				media: store,
+				authMethod: 'session',
+				user: {
+					id: userId,
+					email: 'test-publish@localhost',
+					timezone: 'UTC',
+					totpEnabled: true,
+					mfaVerified: true
+				}
+			}
+		} as never);
+		expect(response.status).toBe(409);
+		expect(await response.json()).toMatchObject({
+			error: expect.stringMatching(/unpinned attempts.*reconcile/i)
+		});
+		const [unchanged] = await db
+			.select()
+			.from(publishTargets)
+			.where(eq(publishTargets.id, targetId));
+		expect(unchanged).toMatchObject({ status: 'failed', attemptCount: 1, approvalRevision: null });
 	});
 
 	async function extraDraft(body = 'Hello from tests') {
@@ -395,6 +456,53 @@ describe('publishTarget integration', () => {
 		expect(row?.remotePostId).toBeNull();
 	});
 
+	it.each([
+		{ scenario: 'publishes with the same approval', editsDraft: false, outcome: 'published' },
+		{ scenario: 'blocks a changed draft', editsDraft: true, outcome: 'failed' }
+	])('$scenario during an unpinned credential refresh', async ({ editsDraft, outcome }) => {
+		const ownDraft = await extraDraft('original approved content');
+		const targetId = newId();
+		const now = new Date();
+		await db.insert(publishTargets).values({
+			id: targetId,
+			draftId: ownDraft,
+			connectionId: connBsky,
+			status: 'pending',
+			createdAt: now,
+			updatedAt: now
+		});
+		await approveTestTarget(db, targetId);
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: null })
+			.where(eq(publishTargets.id, targetId));
+		const refresh = vi.fn(async () => {
+			if (editsDraft) {
+				await db.update(drafts).set({ baseBody: 'unapproved edit' }).where(eq(drafts.id, ownDraft));
+			}
+			return Response.json({
+				accessJwt: 'refreshed-access',
+				refreshJwt: 'refreshed-session',
+				did: 'did:plc:test',
+				handle: 'test.bsky.social'
+			});
+		});
+		const post = vi.fn(() =>
+			Response.json({ uri: 'at://did:plc:test/app.bsky.feed.post/refreshed', cid: 'cid' })
+		);
+		const result = await publishTargetCore(db, TEST_ENV, store, targetId, {
+			fetchImpl: mockFetch({
+				'com.atproto.server.refreshSession': refresh,
+				'com.atproto.server.createSession': refresh,
+				'com.atproto.repo.createRecord': post
+			})
+		});
+		expect(refresh).toHaveBeenCalledTimes(1);
+		expect(result.status).toBe(outcome);
+		expect(post).toHaveBeenCalledTimes(editsDraft ? 0 : 1);
+		if (editsDraft) expect(result.error).toMatch(/approval changed/i);
+	});
+
 	it('publishes to bluesky with mocked HTTP', async () => {
 		const targetId = newId();
 		const now = new Date();
@@ -498,6 +606,7 @@ describe('publishTarget integration', () => {
 		const t1 = newId();
 		const t2 = newId();
 		const ownDraft = await extraDraft('partial');
+		await approveTestTargets(db, ownDraft, [connBsky, connMasto]);
 		await db.insert(publishTargets).values([
 			{
 				id: t1,
@@ -518,7 +627,13 @@ describe('publishTarget integration', () => {
 				updatedAt: now
 			}
 		]);
-		const r1 = await publishTarget(db, TEST_ENV, store, t1, {
+		const [createdTargets] = await Promise.all([
+			db.select().from(publishTargets).where(eq(publishTargets.draftId, ownDraft))
+		]);
+		expect(createdTargets.map((target) => target.approvalRevision)).toEqual([null, null]);
+		const approvedSnapshot = (await approvalSnapshot(db, ownDraft))!;
+		const approvedHash = approvedSnapshot.hash;
+		const r1 = await publishTargetCore(db, TEST_ENV, store, t1, {
 			fetchImpl: mockFetch({
 				'com.atproto.server.createSession': () =>
 					Response.json({
@@ -531,7 +646,14 @@ describe('publishTarget integration', () => {
 					Response.json({ uri: 'at://did:plc:test/app.bsky.feed.post/partial', cid: 'c' })
 			})
 		});
-		const r2 = await publishTarget(db, TEST_ENV, store, t2, {
+		const afterFirst = await approvalSnapshot(db, ownDraft);
+		expect(afterFirst?.destinations).toEqual(approvedSnapshot.destinations);
+		expect(afterFirst?.destinationIdentities).toEqual(approvedSnapshot.destinationIdentities);
+		expect(afterFirst?.draft.baseBody).toBe(approvedSnapshot.draft.baseBody);
+		expect(afterFirst?.draft.title).toBe(approvedSnapshot.draft.title);
+		expect(afterFirst?.draft.projectId).toBe(approvedSnapshot.draft.projectId);
+		expect(afterFirst?.hash).toBe(approvedHash);
+		const r2 = await publishTargetCore(db, TEST_ENV, store, t2, {
 			fetchImpl: mockFetch({
 				'/api/v1/statuses': () => new Response('fail', { status: 500 })
 			})
@@ -539,7 +661,7 @@ describe('publishTarget integration', () => {
 		expect(r1.status).toBe('published');
 		// A provider 500 may follow a successful publish, so owner reconciliation
 		// is required before another attempt.
-		expect(r2.status).toBe('uncertain');
+		expect(r2, JSON.stringify(r2)).toMatchObject({ status: 'uncertain' });
 		const [failedRow] = await db.select().from(publishTargets).where(eq(publishTargets.id, t2));
 		expect(failedRow?.status).toBe('uncertain');
 		expect(failedRow?.scheduledFor).toBeNull();
@@ -1455,7 +1577,7 @@ describe('publish auth classification', () => {
 				},
 				TEST_ENV.APP_ENCRYPTION_KEY
 			),
-			metaJson: JSON.stringify({ threadsUserId: '12345678901234560', maxCharacters: 500 }),
+			metaJson: JSON.stringify({ threadsUserId: '999', maxCharacters: 500 }),
 			status: 'expired',
 			createdAt: now,
 			updatedAt: now

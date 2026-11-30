@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS \`publish_targets\` (
 	\`remote_post_id\` text,
 	\`remote_url\` text,
 	\`error_message\` text,
+	\`approval_revision\` text,
 	\`attempt_count\` integer NOT NULL DEFAULT 0,
 	\`job_id\` text,
 	\`created_at\` integer NOT NULL,
@@ -279,6 +280,52 @@ const BACKFILL_INDEXES = [
 	'CREATE INDEX IF NOT EXISTS draft_media_draft_sha_idx ON draft_media (draft_id, sha256)'
 ];
 
+const APPROVAL_INVALIDATION_TRIGGERS = [
+	`CREATE TRIGGER IF NOT EXISTS draft_variants_approval_insert
+	AFTER INSERT ON draft_variants BEGIN
+		UPDATE drafts SET approval_hash = NULL, approved_at = NULL,
+			updated_at = MAX(updated_at + 1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+		WHERE id = NEW.draft_id;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS draft_variants_approval_update
+	AFTER UPDATE ON draft_variants
+	WHEN OLD.draft_id IS NOT NEW.draft_id OR OLD.platform IS NOT NEW.platform OR
+		OLD.body IS NOT NEW.body OR OLD.options_json IS NOT NEW.options_json
+	BEGIN
+		UPDATE drafts SET approval_hash = NULL, approved_at = NULL,
+			updated_at = MAX(updated_at + 1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+		WHERE id IN (OLD.draft_id, NEW.draft_id);
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS draft_variants_approval_delete
+	AFTER DELETE ON draft_variants BEGIN
+		UPDATE drafts SET approval_hash = NULL, approved_at = NULL,
+			updated_at = MAX(updated_at + 1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+		WHERE id = OLD.draft_id;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS draft_media_approval_insert
+	AFTER INSERT ON draft_media BEGIN
+		UPDATE drafts SET approval_hash = NULL, approved_at = NULL,
+			updated_at = MAX(updated_at + 1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+		WHERE id = NEW.draft_id;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS draft_media_approval_update
+	AFTER UPDATE ON draft_media
+	WHEN OLD.draft_id IS NOT NEW.draft_id OR OLD.storage_key IS NOT NEW.storage_key OR
+		OLD.mime IS NOT NEW.mime OR OLD.size IS NOT NEW.size OR OLD.alt_text IS NOT NEW.alt_text OR
+		OLD.sort_order IS NOT NEW.sort_order OR OLD.segment_index IS NOT NEW.segment_index
+	BEGIN
+		UPDATE drafts SET approval_hash = NULL, approved_at = NULL,
+			updated_at = MAX(updated_at + 1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+		WHERE id IN (OLD.draft_id, NEW.draft_id);
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS draft_media_approval_delete
+	AFTER DELETE ON draft_media BEGIN
+		UPDATE drafts SET approval_hash = NULL, approved_at = NULL,
+			updated_at = MAX(updated_at + 1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+		WHERE id = OLD.draft_id;
+	END`
+];
+
 async function tableColumns(d1: D1Database, table: string): Promise<Set<string>> {
 	const res = await d1.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
 	return new Set((res.results ?? []).map((r) => r.name));
@@ -351,6 +398,10 @@ const COLUMN_BACKFILLS: Array<{ table: string; columns: { name: string; ddl: str
 			{ name: 'sha256', ddl: 'sha256 text' },
 			{ name: 'provenance_json', ddl: 'provenance_json text' }
 		]
+	},
+	{
+		table: 'publish_targets',
+		columns: [{ name: 'approval_revision', ddl: 'approval_revision text' }]
 	},
 	{ table: 'api_keys', columns: [{ name: 'scopes', ddl: 'scopes text' }] },
 	{
@@ -462,6 +513,7 @@ export const SCHEMA_FINGERPRINT = fnv1a(
 		LEGACY_TABLES_SQL,
 		JSON.stringify(COLUMN_BACKFILLS),
 		BACKFILL_INDEXES.join('\n'),
+		APPROVAL_INVALIDATION_TRIGGERS.join('\n'),
 		'publish_targets_draft_conn_idx:unique'
 	].join('\n--\n')
 ).toString(16);
@@ -509,6 +561,7 @@ export async function ensureSchema(d1: D1Database) {
 		.first();
 	if (!row) {
 		await execStatements(d1, INIT_SQL);
+		await ensureApprovalInvalidationTriggers(d1);
 		await recordSchema(d1);
 		return;
 	}
@@ -520,7 +573,12 @@ export async function ensureSchema(d1: D1Database) {
 	for (const ddl of BACKFILL_INDEXES) {
 		await d1.prepare(ddl).run();
 	}
+	await ensureApprovalInvalidationTriggers(d1);
 	await recordSchema(d1);
+}
+
+async function ensureApprovalInvalidationTriggers(d1: D1Database) {
+	for (const ddl of APPROVAL_INVALIDATION_TRIGGERS) await d1.prepare(ddl).run();
 }
 
 async function ensureDraftConnUnique(d1: D1Database) {

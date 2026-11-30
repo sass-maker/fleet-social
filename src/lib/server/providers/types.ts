@@ -82,6 +82,7 @@ export interface ConnectionCredentials {
 	youtubeChannelId?: string;
 	instagramUserId?: string;
 	instagramUsername?: string;
+	mastodonAccountId?: string;
 	tokenIssuedAt?: number;
 }
 
@@ -96,6 +97,8 @@ export interface ConnectionMeta {
 	threadsUserId?: string;
 	xUserId?: string;
 	youtubeChannelId?: string;
+	instagramUserId?: string;
+	mastodonAccountId?: string;
 }
 
 export interface YoutubeUploadState {

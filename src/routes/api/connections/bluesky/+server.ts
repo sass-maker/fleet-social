@@ -1,8 +1,13 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, type SQL } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 import { encryptJson } from '$lib/server/crypto';
-import { newId } from '$lib/server/db/client';
-import { findExistingConnection } from '$lib/server/oauth-callback';
+import { newId, parseJson } from '$lib/server/db/client';
+import {
+	findExistingConnection,
+	hasPotentialDeliveryForConnection,
+	noPotentialDeliveryCondition,
+	updateConnectionIfSnapshot
+} from '$lib/server/oauth-callback';
 import { connections } from '$lib/server/db/schema';
 import { fail, handleError, ok } from '$lib/server/http';
 import { blueskyCreateSession } from '$lib/server/providers';
@@ -32,7 +37,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 		);
 		// Matched on the DID first: a Bluesky handle is a domain and can change,
 		// and a changed handle must revive the account's row, not add a second.
-		const existing = findExistingConnection(
+		let existing = findExistingConnection(
 			await locals.db
 				.select()
 				.from(connections)
@@ -41,6 +46,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 			session.did,
 			'did'
 		);
+		let identityRepairGuard: SQL | undefined;
+		if (existing && !parseJson<Record<string, unknown>>(existing.metaJson, {}).did) {
+			if (await hasPotentialDeliveryForConnection(locals.db, existing.id)) {
+				existing = undefined;
+			} else {
+				identityRepairGuard = noPotentialDeliveryCondition(locals.db, existing.id);
+			}
+		}
 		const now = new Date();
 		const data = {
 			displayName: session.displayName || session.handle || null,
@@ -52,13 +65,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 			updatedAt: now
 		};
 		const connection = existing
-			? (
-					await locals.db
-						.update(connections)
-						.set(data)
-						.where(eq(connections.id, existing.id))
-						.returning()
-				)[0]
+			? await updateConnectionIfSnapshot(locals.db, existing, data, identityRepairGuard)
 			: (
 					await locals.db
 						.insert(connections)
@@ -72,6 +79,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 						.returning()
 				)[0];
 
+		if (!connection) return fail('Account changed during reconnect; try again', 409);
 		return ok({
 			connection: {
 				id: connection.id,

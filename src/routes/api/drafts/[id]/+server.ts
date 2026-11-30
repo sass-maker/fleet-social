@@ -1,19 +1,64 @@
 import { and, eq } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
+import { requiresScheduleApproval } from '$lib/domain/api-scopes';
 import { isFleetProjectId } from '$lib/domain/fleet-projects';
 import { parseDraftBody, parseDraftTitle } from '$lib/domain/validation/draft-fields';
 import { first } from '$lib/server/db/client';
+import {
+	approvalDestinationsAreActive,
+	approvalSnapshot,
+	approvedRevision,
+	identityBoundRevision
+} from '$lib/server/draft-approval';
 import { draftMedia, drafts, publishTargets } from '$lib/server/db/schema';
 import { loadOwnedDraft } from '$lib/server/draft-record';
 import { deleteMediaObjects } from '$lib/server/media';
 import { fail, handleError, ok } from '$lib/server/http';
-import { draftHasInFlightPublish } from '$lib/server/publish-plan';
-import { requireScope, requireUser } from '$lib/server/require';
+import { draftHasInFlightPublish, providerDestinationKey } from '$lib/server/publish-plan';
+import { requireAnyScope, requireScope, requireUser } from '$lib/server/require';
 import { normalizeSelectedConnectionIds } from '$lib/domain/request-limits';
 
-export const GET: RequestHandler = async ({ params, locals }) => {
+export const GET: RequestHandler = async ({ params, locals, url }) => {
 	try {
 		const user = requireUser(locals.user);
+		if (url.searchParams.get('view') === 'approval') {
+			requireAnyScope(locals, ['read', 'schedule']);
+			const owned = await first(
+				locals.db
+					.select({ id: drafts.id })
+					.from(drafts)
+					.where(and(eq(drafts.id, params.id), eq(drafts.userId, user.id)))
+			);
+			if (!owned) return fail('Not found', 404);
+			const snapshot = await approvalSnapshot(locals.db, params.id);
+			const revision = approvedRevision(snapshot);
+			const scheduleOnly = requiresScheduleApproval(locals.apiKeyScopes);
+			if (
+				snapshot &&
+				revision &&
+				(await approvalDestinationsAreActive(locals.db, user.id, snapshot.destinations))
+			) {
+				const needsReconnect =
+					scheduleOnly && snapshot.destinationRows.some((row) => !providerDestinationKey(row));
+				const receiptRevision = needsReconnect
+					? null
+					: scheduleOnly
+						? identityBoundRevision(snapshot)
+						: revision;
+				let reason;
+				if (needsReconnect) reason = 'destinations_require_verification';
+				else if (scheduleOnly && !receiptRevision) reason = 'legacy_approval_requires_review';
+				return ok({
+					approval: {
+						revision: receiptRevision,
+						approvedAt: receiptRevision ? snapshot.draft.approvedAt : null,
+						destinationIds: receiptRevision ? snapshot.destinations : []
+					},
+					...(reason ? { reason } : {})
+				});
+			}
+			return ok({ approval: { revision: null, approvedAt: null, destinationIds: [] } });
+		}
 		requireScope(locals, 'read');
 		const draft = await loadOwnedDraft(locals.db, params.id, user.id);
 		if (!draft) return fail('Not found', 404);

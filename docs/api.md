@@ -56,6 +56,10 @@ curl -s -X POST "$APP_URL/api/drafts/DRAFT_ID/publish" \
 - Do not call `/api/targets/:id/retry` unless the row is `failed` (or a stuck `publishing` older than 15 minutes).
 - Schedule returns **409** if that account is already published or still publishing. Check `error`, `alreadyPublished`, and `inFlight` instead of treating HTTP 200 as "it was scheduled".
 
+## Read an approval revision
+
+GET /api/drafts/:id?view=approval returns an approval record for a reader of the owned draft. The response contains the current approved revision hash, approval time and exact destination IDs while the draft still matches its approval and all selected connections are active. Otherwise the revision and approval time are null and the destination list is empty. An intake-only key cannot read it. Use this separate view when an agent needs to check approval before proposing a delivery.
+
 # Fleet Social draft intake
 
 Fleet product feeds should use a key with only the `intake` scope, generated in Settings. It can call `POST /api/drafts` and cannot approve, schedule, publish, or reconcile outcomes. The instance has one active API key, so generating an intake key replaces any existing API key; browser sessions remain separate.
@@ -71,6 +75,14 @@ Send a canonical active `projectId` and a stable `sourceRef` for idempotency:
 ```
 
 The first request creates a draft; a repeated `(projectId, sourceRef)` returns the existing draft without changing its content. The owner selects connected destinations and approves the saved revision in Compose. Any copy, media, platform variant, or destination change requires renewed approval. If a provider response is uncertain, Posts asks the owner to inspect that account and record the live post URL or confirm no post exists before a manual retry.
+
+## Schedule with a local MCP client
+
+In Fleet Social Settings, select **Approved scheduling only** when generating an API key. Generating a key replaces the currently active API key. Configure your client to run `node /absolute/path/to/fleet-social/scripts/fleet-social-mcp.mjs` after installing the repository's development dependencies. Set `FLEET_SOCIAL_BASE_URL` to the instance's HTTPS origin and provide the key through your client's environment as `FLEET_SOCIAL_MCP_SCHEDULE_KEY`. If Cloudflare Access also protects that origin, configure both `FLEET_SOCIAL_ACCESS_CLIENT_ID` and `FLEET_SOCIAL_ACCESS_CLIENT_SECRET`; the MCP client sends them only to the configured HTTPS origin.
+
+The key can read the approval view and schedule the exact approved draft revision. Read the receipt with `get_draft_approval`, then call `schedule_approved_draft` with its revision, destination IDs and the intended delivery time. One schedule supports up to 10 destinations. Approve any edits in Fleet Social before scheduling again. If a queued revision no longer matches the current approval at delivery time, Fleet Social marks that delivery failed.
+
+Approved scheduling requires a verified canonical provider account ID for every destination. Reconnect legacy accounts from the **Accounts** page before scheduling them through MCP.
 
 ## Generated media
 

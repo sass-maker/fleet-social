@@ -9,6 +9,7 @@ export const GET = createOAuthCallback({
 	// the row identity. The pending row carries the real instance URL, so this
 	// flow has no marker to check.
 	matchInstanceUrl: true,
+	accountIdKey: 'mastodonAccountId',
 	async complete({ pending, code, env }) {
 		// Local hosts are reachable only from a local instance; a real APP_URL
 		// keeps SSRF blocking on.
@@ -28,13 +29,17 @@ export const GET = createOAuthCallback({
 				accessToken: exchanged.accessToken,
 				clientId: exchanged.clientId,
 				clientSecret: exchanged.clientSecret,
-				instanceUrl: exchanged.instanceUrl
+				instanceUrl: exchanged.instanceUrl,
+				mastodonAccountId: exchanged.mastodonAccountId
 			},
 			displayName: exchanged.displayName,
 			handle: exchanged.handle,
 			avatarUrl: exchanged.avatarUrl,
 			instanceUrl: exchanged.instanceUrl,
-			meta: { maxCharacters: exchanged.maxCharacters ?? 500 }
+			meta: {
+				mastodonAccountId: exchanged.mastodonAccountId,
+				maxCharacters: exchanged.maxCharacters ?? 500
+			}
 		};
 	}
 });

@@ -4,7 +4,7 @@ const publicDocumentPaths = Object.keys(
 	JSON.parse(readFileSync('src/lib/server/public-documents.generated.json', 'utf8'))
 );
 const dest = '.svelte-kit/cloudflare/_worker.js';
-let src = readFileSync(dest, 'utf8');
+const src = readFileSync(dest, 'utf8');
 if (src.includes('__COGSEND_HANDLERS__')) process.exit(0);
 
 const handlers = `
@@ -51,9 +51,31 @@ async function cogsendInternal(worker, env, ctx, path, body) {
 
 export default {
 	fetch(request, env, ctx) {
+		const pathname = new URL(request.url).pathname;
+		// Some machine clients make legitimate bodyless API calls. Mark only
+		// known mutation routes as JSON, and only when explicit machine auth is
+		// present without a session cookie (cookie requests retain CSRF checks).
+		const bodyless = request.body === null || request.headers.get('Content-Length') === '0';
+		const bearer = request.headers.get('Authorization')?.trim() ?? '';
+		const machineAuth = /^Bearer\\s+\\S+$/i.test(bearer) ||
+			Boolean(request.headers.get('x-api-key')?.trim()) ||
+			Boolean(request.headers.get('x-cogsend-token')?.trim()) ||
+			Boolean(request.headers.get('x-cogsend-scheduler')?.trim());
+		const knownMachineMutation =
+			(request.method === 'POST' && /^\\/api\\/internal\\/(tick|publish)\\/?$/.test(pathname)) ||
+			(request.method === 'POST' && /^\\/api\\/scheduler\\/test$/.test(pathname)) ||
+			(request.method === 'POST' && /^\\/api\\/targets\\/[^/]+\\/(cancel|retry|reschedule)$/.test(pathname)) ||
+			(request.method === 'POST' && /^\\/api\\/drafts\\/[^/]+\\/duplicate$/.test(pathname)) ||
+			(request.method === 'DELETE' && /^\\/api\\/drafts\\/[^/]+(?:\\/media)?$/.test(pathname)) ||
+			(request.method === 'DELETE' && /^\\/api\\/drafts\\/[^/]+\\/variants$/.test(pathname));
+		if (bodyless && knownMachineMutation && machineAuth && !request.headers.has('Cookie')) {
+			const headers = new Headers(request.headers);
+			headers.set('Content-Type', 'application/json');
+			request = new Request(request, { headers });
+		}
 		// The adapter cache keys only by URL and ignores Vary: Accept.
 		// Bypass its lookup for negotiated HTML URLs; explicit .md URLs remain cacheable.
-		if (${JSON.stringify(publicDocumentPaths)}.includes(new URL(request.url).pathname)) {
+		if (${JSON.stringify(publicDocumentPaths)}.includes(pathname)) {
 			const headers = new Headers(request.headers);
 			headers.set('Cache-Control', 'no-cache');
 			request = new Request(request, { headers });
@@ -92,10 +114,11 @@ export default {
 };
 `;
 
-const replaced = src.replace(/export\s*\{\s*worker_default as default\s*\};?/, handlers);
-if (replaced === src) {
+const defaultExport = /^export default \{/m;
+if (!defaultExport.test(src)) {
 	console.error('wrap-worker: could not find default export to wrap');
 	process.exit(1);
 }
-writeFileSync(dest, replaced);
+const worker = src.replace(defaultExport, 'const worker_default = {');
+writeFileSync(dest, worker + handlers);
 console.log('wrap-worker: attached scheduled + queue handlers');

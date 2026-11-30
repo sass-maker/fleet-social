@@ -1,12 +1,23 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
+import { requiresScheduleApproval } from '$lib/domain/api-scopes';
 import { first } from '$lib/server/db/client';
-import { approvalProblem } from '$lib/server/draft-approval';
+import {
+	approvalSnapshot,
+	approvalSnapshotProblem,
+	allowsLegacyManualResume,
+	approvedRevision,
+	identityBoundRevision
+} from '$lib/server/draft-approval';
 import { connections, drafts } from '$lib/server/db/schema';
 import { fail, handleError, ok } from '$lib/server/http';
-import { classifyConnections, ensureTargets } from '$lib/server/publish-plan';
+import {
+	classifyConnections,
+	ensureTargets,
+	scheduleApprovedTargetsAtomically
+} from '$lib/server/publish-plan';
 import { refreshDraftStatus } from '$lib/server/publish';
-import { requireScope, requireUser } from '$lib/server/require';
+import { requireAnyScope, requireUser } from '$lib/server/require';
 import {
 	connectionIdsOverflow,
 	normalizeConnectionIds,
@@ -16,7 +27,8 @@ import {
 export const POST: RequestHandler = async ({ params, request, locals }) => {
 	try {
 		const user = requireUser(locals.user);
-		requireScope(locals, 'write');
+		requireAnyScope(locals, ['write', 'schedule']);
+		const scheduleOnly = requiresScheduleApproval(locals.apiKeyScopes);
 		const draft = await first(
 			locals.db
 				.select()
@@ -32,8 +44,29 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 		const connectionIds = normalizeConnectionIds(body.connectionIds);
 		const runAt = body.runAt ? new Date(body.runAt) : null;
 		if (!connectionIds.length) return fail('connectionIds required');
-		const reviewProblem = await approvalProblem(locals.db, params.id, connectionIds);
+		const revision: unknown = body.approvalRevision;
+		if (scheduleOnly && revision === undefined) {
+			return fail('approvalRevision required for approved scheduling', 400);
+		}
+		if (
+			revision !== undefined &&
+			(typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision))
+		) {
+			return fail('Invalid approvalRevision', 400);
+		}
+		const review = await approvalSnapshot(locals.db, params.id);
+		const currentRevision = approvedRevision(review);
+		if (scheduleOnly && identityBoundRevision(review) !== revision) {
+			return fail('Reapprove this draft in Fleet Social before MCP scheduling', 409);
+		}
+		const reviewProblem = approvalSnapshotProblem(
+			review,
+			connectionIds,
+			'exact',
+			revision === undefined ? currentRevision : (revision as string)
+		);
 		if (reviewProblem) return fail(reviewProblem, 409);
+		if (!currentRevision) return fail('Review and approve this saved draft before scheduling', 409);
 		const runAtProblem = runAtError(body.runAt, now);
 		if (runAtProblem) return fail(runAtProblem, 400);
 		if (!runAt) return fail('runAt required (ISO date)', 400);
@@ -51,35 +84,62 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 		if (conns.length !== connectionIds.length)
 			return fail('One or more connections not found', 400);
 
-		const classified = await classifyConnections(locals.db, params.id, conns, now);
+		const classified = scheduleOnly
+			? []
+			: await classifyConnections(locals.db, params.id, conns, now);
 		const alreadyPublished = classified
 			.filter((item) => item.kind === 'published')
 			.map((item) => item.connectionId);
 		const inFlight = classified
 			.filter((item) => item.kind === 'inFlight')
 			.map((item) => item.connectionId);
-		if (alreadyPublished.length || inFlight.length) {
+		if (!scheduleOnly && (alreadyPublished.length || inFlight.length)) {
 			const error = inFlight.length ? 'Already publishing' : 'Already published';
 			return fail(error, 409, { alreadyPublished, inFlight });
 		}
 
-		const ensured = await ensureTargets(locals.db, params.id, conns, 'schedule', runAt, now);
-		const blocked = ensured.filter((item) => item.alreadyPublished || item.inFlight);
-		if (blocked.length) {
-			return fail(
-				blocked.some((item) => item.inFlight) ? 'Already publishing' : 'Already published',
-				409,
-				{
-					alreadyPublished: blocked
-						.filter((item) => item.alreadyPublished)
-						.map((item) => item.target.connectionId),
-					inFlight: blocked.filter((item) => item.inFlight).map((item) => item.target.connectionId)
-				}
+		let targets;
+		if (scheduleOnly) {
+			targets = await scheduleApprovedTargetsAtomically(locals.db, {
+				draftId: params.id,
+				userId: user.id,
+				conns,
+				runAt,
+				now,
+				revision: revision as string,
+				draftSelectedConnectionIds: review!.draft.selectedConnectionIds ?? '',
+				approvalVersion: review!.approvalVersion,
+				expectedConnections: review!.destinationRows
+			});
+		} else {
+			const ensured = await ensureTargets(
+				locals.db,
+				params.id,
+				conns,
+				'schedule',
+				runAt,
+				now,
+				currentRevision,
+				allowsLegacyManualResume(review)
 			);
+			const blocked = ensured.filter((item) => item.alreadyPublished || item.inFlight);
+			if (blocked.length) {
+				const inFlightIds = blocked
+					.filter((item) => item.inFlight)
+					.map((item) => item.target.connectionId);
+				const alreadyPublishedIds = blocked
+					.filter((item) => item.alreadyPublished)
+					.map((item) => item.target.connectionId);
+				return fail(inFlightIds.length ? 'Already publishing' : 'Already published', 409, {
+					alreadyPublished: alreadyPublishedIds,
+					inFlight: inFlightIds
+				});
+			}
+			targets = ensured.map((item) => item.target);
 		}
 
-		await refreshDraftStatus(locals.db, params.id);
-		return ok({ targets: ensured.map((item) => item.target), scheduledFor: runAt.toISOString() });
+		if (!scheduleOnly) await refreshDraftStatus(locals.db, params.id);
+		return ok({ targets, scheduledFor: runAt.toISOString() });
 	} catch (err) {
 		return handleError(err);
 	}

@@ -481,6 +481,7 @@ export async function mastodonExchangeCode(
 			status: meRes.status
 		});
 	const me = (await meRes.json()) as {
+		id: string;
 		username: string;
 		display_name: string;
 		avatar: string;
@@ -508,6 +509,7 @@ export async function mastodonExchangeCode(
 		handle: me.acct || me.username,
 		displayName: me.display_name || me.username,
 		avatarUrl: me.avatar,
+		mastodonAccountId: me.id,
 		maxCharacters
 	};
 }

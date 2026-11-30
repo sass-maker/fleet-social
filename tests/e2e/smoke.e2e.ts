@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, request, test, type Page } from '@playwright/test';
 import {
 	E2E_ACCOUNT,
 	E2E_D1_FLAGS,
@@ -360,6 +360,46 @@ test('scheduled publishing card explains the tick and mints a token', async () =
 	const status = await page.request.get('/api/scheduler/tick-token').then((r) => r.json());
 	expect(status.configured).toBe(true);
 	expect(JSON.stringify(status)).not.toContain(token);
+
+	// Existing pingers send only a bearer, with no body or Origin header.
+	// `page.request` shares the interactive browser's session cookie. An
+	// external pinger has no cookie, so use a clean API request context to
+	// prove the documented bearer-only, bodyless transport.
+	const external = await request.newContext({ baseURL: new URL(page.url()).origin });
+	const tick = await external.post('/api/internal/tick', {
+		headers: { Authorization: `Bearer ${token}` }
+	});
+	expect(tick.ok(), `External tick returned HTTP ${tick.status()}: ${await tick.text()}`).toBe(
+		true
+	);
+	const invalidTick = await external.post('/api/internal/tick', {
+		headers: { Authorization: 'Bearer invalid' }
+	});
+	expect(invalidTick.status()).toBe(401);
+	for (const response of [
+		await external.post('/api/targets/not-a-target/cancel', {
+			headers: { Authorization: 'Bearer invalid' }
+		}),
+		await external.post('/api/drafts/not-a-draft/duplicate', {
+			headers: { Authorization: 'Bearer invalid' }
+		}),
+		await external.delete('/api/drafts/not-a-draft/media', {
+			headers: { Authorization: 'Bearer invalid' }
+		}),
+		await external.delete('/api/drafts/not-a-draft/variants?platform=threads', {
+			headers: { Authorization: 'Bearer invalid' }
+		}),
+		await external.post('/api/scheduler/test', {
+			headers: { Authorization: 'Bearer invalid' }
+		})
+	]) {
+		expect(response.status(), await response.text()).toBe(401);
+	}
+	const crossOriginCookieRequest = await page.request.post('/api/targets/not-a-target/cancel', {
+		headers: { Origin: 'https://attacker.example' }
+	});
+	expect(crossOriginCookieRequest.status()).toBe(403);
+	await external.dispose();
 
 	await page.getByRole('button', { name: 'I have saved it' }).click();
 	await expect(revealed).toBeHidden();
@@ -973,7 +1013,9 @@ test('duplicate API, insights page, and failed-tab deep link', async () => {
 	expect(created.status()).toBe(201);
 	const source = (await created.json()).draft;
 
-	const dup = await page.request.post(`/api/drafts/${source.id}/duplicate`);
+	const dup = await page.request.post(`/api/drafts/${source.id}/duplicate`, {
+		headers: { Origin: new URL(page.url()).origin }
+	});
 	expect(dup.status()).toBe(201);
 	const clone = (await dup.json()).draft;
 	expect(clone.id).not.toBe(source.id);
@@ -1204,7 +1246,10 @@ test('deleting an already-deleted draft keeps the card hidden', async () => {
 	await expect(page.getByText(label)).toBeVisible();
 	// Deleted behind the page's back (another tab) while the stale card is
 	// still on screen: a 404 means gone for good, not "restore and complain".
-	expect((await page.request.delete(`/api/drafts/${id}`)).ok()).toBe(true);
+	const deletion = await page.request.delete(`/api/drafts/${id}`, {
+		headers: { Origin: new URL(page.url()).origin }
+	});
+	expect(deletion.ok(), `Delete returned HTTP ${deletion.status()}`).toBe(true);
 	await page.getByRole('button', { name: 'Remove' }).first().click();
 	await page.getByRole('button', { name: 'Remove', exact: true }).last().click();
 	await expect(page.getByText(label)).toBeHidden();
