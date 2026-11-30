@@ -111,6 +111,12 @@ export function isFailureRetryable(err: unknown, message: string): boolean {
 
 class PublishApprovalError extends Error {}
 
+type PublishApprovalContext = {
+	draftId: string;
+	approvalRevision: string | null;
+	approvalFingerprint?: string;
+};
+
 /**
  * Retryable failures stay claimable — the target is rescheduled with backoff
  * by markFailed below, so a scheduler tick finishes it without the user
@@ -478,6 +484,11 @@ export async function publishTarget(
 			skipped: true
 		};
 	}
+	const checkedApproval = {
+		draftId: target.draftId,
+		approvalRevision: reviewRevision,
+		approvalFingerprint: review.hash
+	};
 
 	// Fail fast when the stored credential cannot possibly work (expired
 	// token with no refresh path): mark the connection expired and park the
@@ -671,7 +682,7 @@ export async function publishTarget(
 		const provider = getProvider(conn.platform as PlatformId);
 		const approved = await approvalSnapshot(db, target.draftId);
 		const problem = approvalSnapshotProblem(approved, [conn.id], 'subset', reviewRevision);
-		if (problem || approved?.hash !== review.hash) {
+		if (!approved || problem || approved.hash !== review.hash) {
 			throw new PublishApprovalError(
 				problem ?? 'The draft or its destination changed before publishing'
 			);
@@ -724,7 +735,7 @@ export async function publishTarget(
 				const saved = await persistCredentialsIfCurrent(
 					db,
 					env,
-					target,
+					checkedApproval,
 					effectiveConn,
 					credentialCiphertext,
 					workingCreds
@@ -747,7 +758,7 @@ export async function publishTarget(
 				const saved = await persistCredentialsIfCurrent(
 					db,
 					env,
-					target,
+					checkedApproval,
 					effectiveConn,
 					credentialCiphertext,
 					aligned,
@@ -794,7 +805,7 @@ export async function publishTarget(
 					latestConnection.credentialsEncrypted,
 					env.APP_ENCRYPTION_KEY
 				);
-				await assertApprovedCredentials(db, target, latestConnection, workingCreds);
+				await assertApprovedCredentials(db, checkedApproval, latestConnection, workingCreds);
 				effectiveConn = latestConnection;
 				authSnapshot = latestConnection;
 				effectiveMeta = parseJson<typeof meta>(latestConnection.metaJson, {});
@@ -1007,7 +1018,7 @@ export async function publishTarget(
 
 async function assertApprovedCredentials(
 	db: AppDb,
-	target: PublishTargetRow,
+	target: PublishApprovalContext,
 	connection: typeof connections.$inferSelect,
 	credentials: ConnectionCredentials
 ) {
@@ -1019,7 +1030,11 @@ async function assertApprovedCredentials(
 		'subset',
 		target.approvalRevision
 	);
-	if (problem) throw new PublishApprovalError(problem);
+	if (problem || (target.approvalFingerprint && snapshot?.hash !== target.approvalFingerprint)) {
+		throw new PublishApprovalError(
+			problem ?? 'The draft or its destination changed before publishing'
+		);
+	}
 	if (connection.status === 'disconnected') {
 		throw new PublishApprovalError(
 			'The approved destination is no longer connected (identity check)'
@@ -1036,7 +1051,7 @@ async function assertApprovedCredentials(
 export async function persistCredentialsIfCurrent(
 	db: AppDb,
 	env: AppEnv,
-	target: PublishTargetRow,
+	target: PublishApprovalContext,
 	connection: typeof connections.$inferSelect,
 	expectedCiphertext: string,
 	credentials: ConnectionCredentials,
