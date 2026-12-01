@@ -95,29 +95,27 @@ export const GET: RequestHandler = async ({ params, locals, request, url }) => {
 
 		const byConnection = new Map(rows.map((row) => [row.connectionId, row]));
 		return privateResponse(
-			json(
-				{
-					receipt: {
-						approvalRevision,
-						targets: snapshot.destinations.map((connectionId) => {
-							const row = byConnection.get(connectionId);
-							const scheduledFor = row?.scheduledFor?.getTime();
-							return {
-								connectionId,
-								status: row
-									? publicStatuses.has(row.status)
-										? row.status
-										: 'unknown'
-									: 'not_scheduled',
-								scheduledFor:
-									row && scheduledFor !== undefined && Number.isFinite(scheduledFor)
-										? new Date(scheduledFor).toISOString()
-										: null
-							};
-						})
-					}
+			json({
+				receipt: {
+					approvalRevision,
+					targets: snapshot.destinations.map((connectionId) => {
+						const row = byConnection.get(connectionId);
+						const scheduledFor = row?.scheduledFor?.getTime();
+						return {
+							connectionId,
+							status: row
+								? publicStatuses.has(row.status)
+									? row.status
+									: 'unknown'
+								: 'not_scheduled',
+							scheduledFor:
+								row && scheduledFor !== undefined && Number.isFinite(scheduledFor)
+									? new Date(scheduledFor).toISOString()
+									: null
+						};
+					})
 				}
-			)
+			})
 		);
 	} catch (err) {
 		return privateResponse(handleError(err));

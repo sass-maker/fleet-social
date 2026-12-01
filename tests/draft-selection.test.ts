@@ -905,17 +905,17 @@ describe('draft selected accounts', () => {
 			}
 		});
 		expect((await readReceipt(`approvalRevision=${revision}&debug=1`)).status).toBe(400);
-		expect((await readReceipt(`approvalRevision=${revision}`, ['schedule'], userId, 'HEAD')).status).toBe(
-			405
-		);
-		expect((await readReceipt(`approvalRevision=${revision}&approvalRevision=${revision}`)).status).toBe(
-			400
-		);
+		expect(
+			(await readReceipt(`approvalRevision=${revision}`, ['schedule'], userId, 'HEAD')).status
+		).toBe(405);
+		expect(
+			(await readReceipt(`approvalRevision=${revision}&approvalRevision=${revision}`)).status
+		).toBe(400);
 		expect((await readReceipt(`approvalRevision=${revision}`, ['read'])).status).toBe(403);
 		expect((await readReceipt(`approvalRevision=${revision}`, ['write'])).status).toBe(403);
-		expect((await readReceipt(`approvalRevision=${revision}`, ['schedule'], 'another-owner')).status).toBe(
-			404
-		);
+		expect(
+			(await readReceipt(`approvalRevision=${revision}`, ['schedule'], 'another-owner')).status
+		).toBe(404);
 		expect((await readReceipt(`approvalRevision=${'0'.repeat(64)}`)).status).toBe(409);
 
 		const runAt = new Date(Date.now() + 60_000);
