@@ -84,6 +84,12 @@ The token can read only approved-draft metadata, the receipt for its exact curre
 
 Approved scheduling requires a verified canonical provider account ID for every destination. Reconnect legacy accounts from the **Accounts** page before scheduling them through MCP.
 
+## Read the workspace with the same MCP client
+
+Provide a personal API key with the **Read** scope through `FLEET_SOCIAL_MCP_READ_KEY` to enable draft summaries, the delivery queue, delivery insights and connected accounts. The personal key slot holds one active key, so generating a replacement revokes the previous personal key. The separate approved-scheduling token works alongside the read key. You can configure only the read key for a read-only client.
+
+The tools return draft titles and IDs, project and delivery status, dates, account handles, and delivery aggregates. They exclude post copy, attached media, account credentials and raw provider errors.
+
 ## Generated media
 
 Any generator hands its finished video or image to Fleet Social the same way: a local clipping agent such as Mashup, a cloud render job, or a generation API called on a schedule. Create or find the draft as above, then attach the file to it with `POST /api/drafts/:id/media` as multipart form data with a `file` field and a `receipt` field holding this JSON:

@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { registerFleetSocialWorkspaceReads } from './fleet-social-mcp-reads.mjs';
 
 const entityId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
 const approvedDestinationIds = z
@@ -68,10 +69,11 @@ function message(text, isError = false) {
 	return { content: [{ type: /** @type {const} */ ('text'), text }], isError };
 }
 
-/** @param {{baseUrl: string, token?: string, accessClientId?: string, accessClientSecret?: string, fetchImpl?: typeof fetch}} options */
+/** @param {{baseUrl: string, token?: string, readToken?: string, accessClientId?: string, accessClientSecret?: string, fetchImpl?: typeof fetch}} options */
 export function buildFleetSocialMcp({
 	baseUrl,
 	token,
+	readToken,
 	accessClientId,
 	accessClientSecret,
 	fetchImpl = fetch
@@ -85,8 +87,17 @@ export function buildFleetSocialMcp({
 	) {
 		throw new Error('Set FLEET_SOCIAL_BASE_URL to the HTTPS origin of your Fleet Social instance.');
 	}
-	if (!/^(?:cog|sched)_[a-fA-F0-9]{64}$/.test(token ?? '')) {
+	if (token && !/^(?:cog|sched)_[a-fA-F0-9]{64}$/.test(token)) {
 		throw new Error('Set FLEET_SOCIAL_MCP_SCHEDULE_KEY to an approved-scheduling key or token.');
+	}
+	if (readToken && !/^cog_[a-fA-F0-9]{64}$/.test(readToken)) {
+		throw new Error('Set FLEET_SOCIAL_MCP_READ_KEY to a read-only API key.');
+	}
+	if (!token && !readToken) {
+		throw new Error('Configure a Fleet Social scheduling key, a read-only API key, or both.');
+	}
+	if (token && token === readToken) {
+		throw new Error('Use separate Fleet Social credentials for scheduling and workspace reads.');
 	}
 	if (Boolean(accessClientId) !== Boolean(accessClientSecret)) {
 		throw new Error('Configure both Cloudflare Access service-token values or neither.');
@@ -95,8 +106,9 @@ export function buildFleetSocialMcp({
 	const server = new McpServer(
 		{ name: 'fleet-social', version: '0.1.0' },
 		{
-			instructions:
-				'Use get_draft_approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social. Use get_approved_schedule_receipt to read schedule status for that same current approval revision.'
+			instructions: token
+				? 'Use get_draft_approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social. Use get_approved_schedule_receipt to read schedule status for that same current approval revision.'
+				: 'Read Fleet Social draft summaries, deliveries, insights and connected accounts for the account that granted read access.'
 		}
 	);
 
@@ -105,14 +117,16 @@ export function buildFleetSocialMcp({
 	 * @param {string} path
 	 * @param {import('zod').ZodType<Result>} schema
 	 * @param {Record<string, unknown>} [input]
+	 * @param {string} [credential]
 	 */
-	async function call(path, schema, input) {
+	async function call(path, schema, input, credential = token) {
+		const isWorkspaceRead = credential === readToken;
 		let response;
 		try {
 			response = await fetchImpl(new URL(path, base), {
 				method: input ? 'POST' : 'GET',
 				headers: {
-					Authorization: 'Bearer ' + token,
+					Authorization: 'Bearer ' + credential,
 					Accept: 'application/json',
 					...(accessClientId && accessClientSecret
 						? {
@@ -128,25 +142,44 @@ export function buildFleetSocialMcp({
 			});
 		} catch {
 			return message(
-				'Fleet Social was unavailable. Check delivery state before retrying a schedule.',
+				isWorkspaceRead
+					? 'Fleet Social workspace reads are unavailable.'
+					: 'Fleet Social was unavailable. Check delivery state before retrying a schedule.',
 				true
 			);
 		}
 		if (!response.ok) {
 			return message(
-				errors[response.status] ?? 'Fleet Social could not complete the request.',
+				isWorkspaceRead
+					? response.status === 401 || response.status === 403
+						? 'Fleet Social workspace reads require a valid read-only API key.'
+						: 'Fleet Social could not read that workspace view.'
+					: (errors[response.status] ?? 'Fleet Social could not complete the request.'),
 				true
 			);
 		}
 		const result = schema.safeParse(await response.json().catch(() => null));
 		if (!result.success) {
 			return message(
-				'Fleet Social returned an unexpected response. Check the draft before retrying.',
+				isWorkspaceRead
+					? 'Fleet Social returned an unexpected workspace response.'
+					: 'Fleet Social returned an unexpected response. Check the draft before retrying.',
 				true
 			);
 		}
 		return result.data;
 	}
+
+	if (readToken) {
+		registerFleetSocialWorkspaceReads(server, async (path, schema) => {
+			const data = await call(path, schema, undefined, readToken);
+			if ('isError' in data && Array.isArray(data.content)) {
+				return /** @type {import('@modelcontextprotocol/sdk/types.js').CallToolResult} */ (data);
+			}
+			return { ...message('Fleet Social workspace data loaded.'), structuredContent: data };
+		});
+	}
+	if (!token) return server;
 
 	server.registerTool(
 		'get_draft_approval',
@@ -254,13 +287,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const server = buildFleetSocialMcp({
 			baseUrl: process.env.FLEET_SOCIAL_BASE_URL ?? '',
 			token: process.env.FLEET_SOCIAL_MCP_SCHEDULE_KEY,
+			readToken: process.env.FLEET_SOCIAL_MCP_READ_KEY,
 			accessClientId: process.env.FLEET_SOCIAL_ACCESS_CLIENT_ID,
 			accessClientSecret: process.env.FLEET_SOCIAL_ACCESS_CLIENT_SECRET
 		});
 		await server.connect(new StdioServerTransport());
 	} catch {
 		console.error(
-			'Provide the HTTPS Fleet Social origin and approved-scheduling key in the MCP environment.'
+			'Provide the HTTPS Fleet Social origin and a scheduling key or read-only API key in the MCP environment.'
 		);
 		process.exitCode = 1;
 	}
