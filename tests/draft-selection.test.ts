@@ -879,8 +879,15 @@ describe('draft selected accounts', () => {
 		const id = body.draft.id;
 		expect(await approveDraft(db, id, userId)).toBeTruthy();
 		const revision = (await approvalSnapshot(db, id))!.hash;
-		const readReceipt = (query: string, scopes = ['schedule'], owner = userId, method = 'GET') => {
-			const url = new URL(`https://fleet.example/api/drafts/example/schedule-receipt?${query}`);
+		const readReceipt = (
+			query: string,
+			scopes = ['schedule'],
+			owner = userId,
+			method = 'GET'
+		) => {
+			const url = new URL(
+				`https://fleet.example/api/drafts/example/schedule-receipt?${query}`
+			);
 			const locals = localsFor();
 			return scheduleReceiptGET({
 				params: { id },
