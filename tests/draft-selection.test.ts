@@ -929,7 +929,7 @@ describe('draft selected accounts', () => {
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
 					approvalRevision: revision,
-					connectionIds: [connA, connB],
+					connectionIds: [connA],
 					runAt: runAt.toISOString()
 				})
 			}),
@@ -942,8 +942,8 @@ describe('draft selected accounts', () => {
 		expect(receiptBody.receipt.targets).toEqual(
 			[connA, connB].sort().map((connectionId) => ({
 				connectionId,
-				status: 'scheduled',
-				scheduledFor: runAt.toISOString()
+				status: connectionId === connA ? 'scheduled' : 'not_scheduled',
+				scheduledFor: connectionId === connA ? runAt.toISOString() : null
 			}))
 		);
 		expect(receiptBody).not.toHaveProperty('draft');
@@ -952,7 +952,7 @@ describe('draft selected accounts', () => {
 		await db
 			.update(publishTargets)
 			.set({ approvalRevision: '0'.repeat(64) })
-			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connA)));
 		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
 		await patchDraft(id, { baseBody: 'new content' });
 		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);

@@ -75,11 +75,7 @@ export const GET: RequestHandler = async ({ params, locals, request, url }) => {
 					inArray(publishTargets.connectionId, snapshot.destinations)
 				)
 			);
-		if (
-			rows.length !== 0 &&
-			(rows.length !== snapshot.destinations.length ||
-				rows.some((row) => row.approvalRevision !== approvalRevision))
-		) {
+		if (rows.some((row) => row.approvalRevision !== approvalRevision)) {
 			return privateResponse(fail('Schedule history needs reconciliation in Fleet Social.', 409));
 		}
 		const currentSnapshot = await approvalSnapshot(locals.db, params.id);
