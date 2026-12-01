@@ -98,7 +98,7 @@ export const GET: RequestHandler = async ({ params, locals, request, url }) => {
 			json({
 				receipt: {
 					approvalRevision,
-					targets: snapshot.destinations.map((connectionId) => {
+					targets: [...snapshot.destinations].sort().map((connectionId) => {
 						const row = byConnection.get(connectionId);
 						const scheduledFor = row?.scheduledFor?.getTime();
 						return {

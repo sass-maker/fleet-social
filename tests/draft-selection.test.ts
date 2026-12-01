@@ -905,8 +905,11 @@ describe('draft selected accounts', () => {
 			receipt: {
 				approvalRevision: revision,
 				targets: [
-					{ connectionId: connA, status: 'not_scheduled', scheduledFor: null },
-					{ connectionId: connB, status: 'not_scheduled', scheduledFor: null }
+					...[connA, connB].sort().map((connectionId) => ({
+						connectionId,
+						status: 'not_scheduled',
+						scheduledFor: null
+					}))
 				]
 			}
 		});
@@ -936,10 +939,13 @@ describe('draft selected accounts', () => {
 		const receipt = await readReceipt(`approvalRevision=${revision}`);
 		expect(receipt.headers.get('Cache-Control')).toBe('private, no-store');
 		const receiptBody = await receipt.json();
-		expect(receiptBody.receipt.targets).toEqual([
-			{ connectionId: connA, status: 'scheduled', scheduledFor: runAt.toISOString() },
-			{ connectionId: connB, status: 'scheduled', scheduledFor: runAt.toISOString() }
-		]);
+		expect(receiptBody.receipt.targets).toEqual(
+			[connA, connB].sort().map((connectionId) => ({
+				connectionId,
+				status: 'scheduled',
+				scheduledFor: runAt.toISOString()
+			}))
+		);
 		expect(receiptBody).not.toHaveProperty('draft');
 		expect(receiptBody).not.toHaveProperty('providerError');
 
