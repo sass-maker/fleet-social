@@ -6,8 +6,9 @@
  * visit, so a deployment does not have to know its own hostname before it
  * exists), the display name (set in Settings → Instance, so renaming an
  * instance is a form field rather than a redeploy), what the last deploy did
- * with the cron trigger, the tick token, and the cached release check — see the
- * constants below and their owners (tick-token.ts, release.ts).
+ * with the cron trigger, the tick and approved-scheduling tokens, and the
+ * cached release check — see their owners (tick-token.ts, schedule-token.ts,
+ * release.ts).
  *
  * Cached per database handle in module scope, for a minute at a time: a
  * deployment that pins APP_URL never reads for it, and everything else should
@@ -15,7 +16,7 @@
  * isolates, and a write only updates the cache of the isolate that made it —
  * without one, a rename would never reach the others. The cache is keyed weakly
  * so a value cannot outlive the binding it came from (tests, hot reloads).
- * Security-relevant reads (the tick token) pass `fresh` and skip it.
+ * Security-relevant reads (the tick and scheduling tokens) pass `fresh` and skip it.
  */
 import { eq } from 'drizzle-orm';
 import {

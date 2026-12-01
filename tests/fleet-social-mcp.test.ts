@@ -16,7 +16,7 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		runAt: '2026-12-01T10:00:00.000Z'
 	};
 	const baseUrl = 'https://social.invalid';
-	const token = 'cog_' + 'f'.repeat(64);
+	const token = 'sched_' + 'f'.repeat(64);
 	const fetchImpl = vi
 		.fn<typeof fetch>()
 		.mockResolvedValueOnce(Response.json({ approval, privateField: 'not exposed' }))
@@ -87,6 +87,27 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		expect(overCap.isError).toBe(true);
 		expect(JSON.stringify(overCap)).toContain('at most 10');
 		expect(fetchImpl).toHaveBeenCalledTimes(3);
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('continues to accept existing schedule-scoped API keys', async () => {
+	const server = buildFleetSocialMcp({
+		baseUrl: 'https://social.invalid',
+		token: 'cog_' + 'f'.repeat(64),
+		fetchImpl: vi.fn<typeof fetch>()
+	});
+	const client = new Client({ name: 'fleet-social-legacy-key-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	try {
+		expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
+			'get_draft_approval',
+			'schedule_approved_draft'
+		]);
 	} finally {
 		await client.close();
 		await server.close();

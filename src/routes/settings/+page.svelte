@@ -86,6 +86,13 @@
 	let tickTokenCopied = $state(false);
 	let tickTokenBusy = $state(false);
 	let tickConfirm: 'rotate' | 'revoke' | null = $state(null);
+	type ScheduleTokenMeta = { configured: boolean; prefix: string | null; createdAt: string | null };
+	let scheduleToken = $state<ScheduleTokenMeta | null>(null);
+	let scheduleTokenLoaded = $state(false);
+	let scheduleTokenRevealed = $state<string | null>(null);
+	let scheduleTokenCopied = $state(false);
+	let scheduleTokenBusy = $state(false);
+	let scheduleTokenConfirm: 'rotate' | 'revoke' | null = $state(null);
 	let tickTestBusy = $state(false);
 	let tickTestMessage = $state<string | null>(null);
 	// The update check: a courtesy, so a failure is silent and only a real
@@ -295,6 +302,12 @@
 			if (!res.ok || gen !== loadGen) return;
 			if (gen !== loadGen) return;
 			tickToken = await res.json();
+		});
+		track(fetch('/api/scheduler/schedule-token'), async (res) => {
+			if (gen !== loadGen) return;
+			scheduleTokenLoaded = true;
+			if (!res.ok) return;
+			scheduleToken = await res.json();
 		});
 		track(fetch('/api/release'), async (res) => {
 			if (!res.ok || gen !== loadGen) return;
@@ -643,6 +656,58 @@
 		}
 	}
 
+	async function generateScheduleToken() {
+		scheduleTokenBusy = true;
+		err = null;
+		try {
+			const res = await fetch('/api/scheduler/schedule-token', { method: 'POST' });
+			const payload = await res.json();
+			if (!res.ok) throw new Error(payload.error || 'Could not create a scheduling token');
+			scheduleTokenRevealed = payload.token;
+			scheduleTokenCopied = false;
+			scheduleTokenConfirm = null;
+			await load();
+		} catch (e) {
+			err = humanizeError(e instanceof Error ? e.message : 'Could not create a scheduling token');
+		} finally {
+			scheduleTokenBusy = false;
+		}
+	}
+
+	async function revokeScheduleToken() {
+		scheduleTokenBusy = true;
+		err = null;
+		try {
+			const res = await fetch('/api/scheduler/schedule-token', { method: 'DELETE' });
+			const payload = await res.json().catch(() => ({}));
+			if (!res.ok) throw new Error(payload.error || 'Could not revoke the scheduling token');
+			scheduleTokenConfirm = null;
+			scheduleTokenRevealed = null;
+			scheduleTokenCopied = false;
+			msg = 'Scheduling token revoked';
+			await load();
+		} catch (e) {
+			err = humanizeError(e instanceof Error ? e.message : 'Could not revoke the scheduling token');
+		} finally {
+			scheduleTokenBusy = false;
+		}
+	}
+
+	async function copyScheduleToken() {
+		if (!scheduleTokenRevealed) return;
+		try {
+			await navigator.clipboard.writeText(scheduleTokenRevealed);
+			scheduleTokenCopied = true;
+		} catch {
+			err = 'Copy failed — select the token manually';
+		}
+	}
+
+	function dismissScheduleToken() {
+		scheduleTokenRevealed = null;
+		scheduleTokenCopied = false;
+	}
+
 	async function copyTickValue(value: string, which: 'token' | 'url') {
 		try {
 			await navigator.clipboard.writeText(value);
@@ -979,7 +1044,8 @@
 			<p class="mb-6 max-w-md text-[13px] leading-relaxed font-medium text-stone-500">
 				Choose draft intake for Fleet product feeds. That key can submit project-attributed drafts
 				but cannot review or publish them. A scheduling key can queue a draft after you approve it.
-				A full key can manage posts. Generating a replacement revokes the current key. See the
+				A full key can manage posts. Generating a replacement revokes the current key. The separate
+				MCP scheduling token below does not replace this key. See the
 				<a
 					href="/api"
 					class="font-bold text-foreground underline underline-offset-2 hover:text-stone-700"
@@ -1105,6 +1171,114 @@
 				>
 					Generate API key
 				</button>
+			{/if}
+		</div>
+
+		<div
+			class="rounded-[2rem] border border-stone-200/80 bg-card p-6 shadow-[0_8px_30px_-12px_rgb(28_25_23/0.06)] sm:p-8"
+			aria-label="Approved scheduling token"
+			data-testid="schedule-token-section"
+		>
+			<h2 class="mb-2 text-[17px] font-extrabold tracking-tight text-foreground">
+				MCP approved scheduling
+			</h2>
+			<p class="mb-5 max-w-xl text-[13px] leading-relaxed font-medium text-stone-500">
+				This separate token can read one draft's approval revision and exact destinations, then
+				submit that approved draft for scheduling. It cannot read draft content, change drafts,
+				publish now, or access other API routes. Revoke it here without changing your personal API
+				key.
+			</p>
+			{#if scheduleTokenRevealed}
+				<div class="space-y-4" data-testid="schedule-token-reveal">
+					<div class="rounded-xl border border-amber-200/50 bg-amber-50/50 p-4">
+						<p class="text-[13px] font-bold text-amber-900">New approved-scheduling token</p>
+						<p class="mt-1 text-[13px] font-medium text-amber-700">
+							Copy it into the Fleet Social MCP connection now. It is shown once and does not
+							replace your API key.
+						</p>
+					</div>
+					<code
+						class="block rounded-xl border border-stone-200/80 bg-stone-50 px-4 py-3 font-mono text-[13px] break-all text-foreground shadow-sm select-all"
+						data-testid="schedule-token-value">{scheduleTokenRevealed}</code
+					>
+					<div class="flex flex-wrap items-center gap-2">
+						<button
+							type="button"
+							onclick={() => void copyScheduleToken()}
+							class="rounded-full bg-stone-900 px-6 py-2.5 text-[13px] font-bold text-white shadow-md transition-all hover:bg-stone-800"
+							>{scheduleTokenCopied ? 'Copied' : 'Copy token'}</button
+						>
+						<button
+							type="button"
+							onclick={dismissScheduleToken}
+							class="rounded-full bg-stone-100 px-6 py-2.5 text-[13px] font-bold text-stone-700 transition-all hover:bg-stone-200"
+							>I have saved it</button
+						>
+					</div>
+				</div>
+			{:else}
+				<div
+					class="mb-5 rounded-xl border border-stone-200/80 bg-stone-50/50 p-4"
+					data-testid="schedule-token-status"
+				>
+					{#if !scheduleTokenLoaded}
+						<p class="text-[13px] font-medium text-stone-500">Checking token status…</p>
+					{:else if !scheduleToken}
+						<p class="text-[13px] font-medium text-stone-500">
+							Could not load scheduling token status.
+						</p>
+					{:else if scheduleToken.configured}
+						<p class="flex flex-wrap items-center gap-2 text-[13px] font-extrabold text-foreground">
+							Active scheduling token
+							<code
+								class="rounded bg-emerald-100/50 px-1.5 py-0.5 font-mono text-[12px] text-emerald-700"
+							>
+								{scheduleToken.prefix}…
+							</code>
+						</p>
+						<p class="mt-1 text-[11px] font-medium text-stone-500">
+							Created {keyDate(scheduleToken.createdAt)} · shown once when generated
+						</p>
+					{:else}
+						<p class="text-[13px] font-medium text-stone-500">
+							No approved-scheduling token is active.
+						</p>
+					{/if}
+				</div>
+				<div class="flex flex-wrap gap-2">
+					{#if !scheduleTokenLoaded || !scheduleToken}
+						<button
+							type="button"
+							onclick={() => void load()}
+							class="rounded-full border border-stone-300 px-6 py-2.5 text-[13px] font-bold text-stone-700 transition-colors hover:bg-stone-100"
+							>Retry</button
+						>
+					{:else if scheduleToken.configured}
+						<button
+							type="button"
+							onclick={() => (scheduleTokenConfirm = 'rotate')}
+							disabled={scheduleTokenBusy}
+							class="rounded-full bg-stone-100 px-6 py-2.5 text-[13px] font-bold text-stone-700 transition-all hover:bg-stone-200 disabled:opacity-50"
+							>Generate replacement</button
+						>
+						<button
+							type="button"
+							onclick={() => (scheduleTokenConfirm = 'revoke')}
+							disabled={scheduleTokenBusy}
+							class="rounded-full bg-red-50 px-6 py-2.5 text-[13px] font-bold text-red-700 transition-all hover:bg-red-100 disabled:opacity-50"
+							>Revoke</button
+						>
+					{:else}
+						<button
+							type="button"
+							onclick={() => (scheduleTokenConfirm = 'rotate')}
+							disabled={scheduleTokenBusy}
+							data-testid="schedule-token-generate"
+							class="rounded-full bg-stone-900 px-6 py-2.5 text-[13px] font-bold text-white shadow-md transition-all hover:bg-stone-800 disabled:opacity-50"
+							>Generate scheduling token</button
+						>
+					{/if}
+				</div>
 			{/if}
 		</div>
 
@@ -1624,6 +1798,24 @@
 	busy={tickTokenBusy}
 	onConfirm={() => void (tickConfirm === 'revoke' ? revokeTickToken() : generateTickToken())}
 	onCancel={() => (tickConfirm = null)}
+/>
+
+<ConfirmDialog
+	open={scheduleTokenConfirm !== null}
+	idPrefix="schedule-token-dialog"
+	title={scheduleTokenConfirm === 'revoke' ? 'Revoke scheduling token?' : 'New scheduling token?'}
+	body={scheduleTokenConfirm === 'revoke'
+		? 'The Fleet Social MCP connection stops reading approvals and scheduling immediately. Your API key is unchanged.'
+		: scheduleToken?.configured
+			? 'The current scheduling token stops working immediately. The new token is shown once; your API key is unchanged.'
+			: 'The token is shown once. Copy it into the Fleet Social MCP connection before closing.'}
+	confirmLabel={scheduleTokenConfirm === 'revoke' ? 'Revoke' : 'Generate'}
+	cancelLabel="Keep"
+	tone={scheduleTokenConfirm === 'revoke' ? 'danger' : 'primary'}
+	busy={scheduleTokenBusy}
+	onConfirm={() =>
+		void (scheduleTokenConfirm === 'revoke' ? revokeScheduleToken() : generateScheduleToken())}
+	onCancel={() => (scheduleTokenConfirm = null)}
 />
 
 <ConfirmDialog
