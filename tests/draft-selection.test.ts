@@ -879,22 +879,25 @@ describe('draft selected accounts', () => {
 		const id = body.draft.id;
 		expect(await approveDraft(db, id, userId)).toBeTruthy();
 		const revision = (await approvalSnapshot(db, id))!.hash;
-		const readReceipt = (
-			query: string,
-			scopes = ['schedule'],
-			owner = userId,
-			method = 'GET'
-		) => {
+		const readReceipt = (query: string, scopes = ['schedule'], owner = userId, method = 'GET') => {
 			const url = new URL(`https://fleet.example/api/drafts/example/schedule-receipt?${query}`);
+			const locals = localsFor();
 			return scheduleReceiptGET({
 				params: { id },
 				url,
 				request: new Request(url, { method }),
-				locals: { ...localsFor(), user: { ...localsFor().user, id: owner }, apiKeyScopes: scopes }
+				locals: { ...locals, user: { ...locals.user, id: owner }, apiKeyScopes: scopes }
 			} as never) as Promise<Response>;
 		};
+		const receiptStatus = async (
+			query: string,
+			scopes = ['schedule'],
+			owner = userId,
+			method = 'GET'
+		) => (await readReceipt(query, scopes, owner, method)).status;
 
-		const empty = await readReceipt(`approvalRevision=${revision}`);
+		const revisionQuery = `approvalRevision=${revision}`;
+		const empty = await readReceipt(revisionQuery);
 		expect(await empty.json()).toEqual({
 			receipt: {
 				approvalRevision: revision,
@@ -904,19 +907,13 @@ describe('draft selected accounts', () => {
 				]
 			}
 		});
-		expect((await readReceipt(`approvalRevision=${revision}&debug=1`)).status).toBe(400);
-		expect(
-			(await readReceipt(`approvalRevision=${revision}`, ['schedule'], userId, 'HEAD')).status
-		).toBe(405);
-		expect(
-			(await readReceipt(`approvalRevision=${revision}&approvalRevision=${revision}`)).status
-		).toBe(400);
-		expect((await readReceipt(`approvalRevision=${revision}`, ['read'])).status).toBe(403);
-		expect((await readReceipt(`approvalRevision=${revision}`, ['write'])).status).toBe(403);
-		expect(
-			(await readReceipt(`approvalRevision=${revision}`, ['schedule'], 'another-owner')).status
-		).toBe(404);
-		expect((await readReceipt(`approvalRevision=${'0'.repeat(64)}`)).status).toBe(409);
+		expect(await receiptStatus(`${revisionQuery}&debug=1`)).toBe(400);
+		expect(await receiptStatus(revisionQuery, ['schedule'], userId, 'HEAD')).toBe(405);
+		expect(await receiptStatus(`${revisionQuery}&${revisionQuery}`)).toBe(400);
+		expect(await receiptStatus(revisionQuery, ['read'])).toBe(403);
+		expect(await receiptStatus(revisionQuery, ['write'])).toBe(403);
+		expect(await receiptStatus(revisionQuery, ['schedule'], 'another-owner')).toBe(404);
+		expect(await receiptStatus(`approvalRevision=${'0'.repeat(64)}`)).toBe(409);
 
 		const runAt = new Date(Date.now() + 60_000);
 		const scheduled = (await schedulePOST({
