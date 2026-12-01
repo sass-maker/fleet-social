@@ -922,7 +922,7 @@ describe('draft selected accounts', () => {
 		expect(await receiptStatus(`approvalRevision=${'0'.repeat(64)}`)).toBe(409);
 
 		const runAt = new Date(Date.now() + 60_000);
-		const scheduled = (await schedulePOST({
+		const partialSchedule = (await schedulePOST({
 			params: { id },
 			request: new Request('https://fleet.example/api/drafts/example/schedule', {
 				method: 'POST',
@@ -935,6 +935,21 @@ describe('draft selected accounts', () => {
 			}),
 			locals: { ...localsFor(), apiKeyScopes: ['schedule'] }
 		} as never)) as Response;
+		expect(partialSchedule.status).toBe(409);
+
+		const scheduled = (await schedulePOST({
+			params: { id },
+			request: new Request('https://fleet.example/api/drafts/example/schedule', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					approvalRevision: revision,
+					connectionIds: [connA, connB],
+					runAt: runAt.toISOString()
+				})
+			}),
+			locals: { ...localsFor(), apiKeyScopes: ['schedule'] }
+		} as never)) as Response;
 		expect(scheduled.status).toBe(200);
 		const receipt = await readReceipt(`approvalRevision=${revision}`);
 		expect(receipt.headers.get('Cache-Control')).toBe('private, no-store');
@@ -942,8 +957,8 @@ describe('draft selected accounts', () => {
 		expect(receiptBody.receipt.targets).toEqual(
 			[connA, connB].sort().map((connectionId) => ({
 				connectionId,
-				status: connectionId === connA ? 'scheduled' : 'not_scheduled',
-				scheduledFor: connectionId === connA ? runAt.toISOString() : null
+				status: 'scheduled',
+				scheduledFor: runAt.toISOString()
 			}))
 		);
 		expect(receiptBody).not.toHaveProperty('draft');
@@ -952,7 +967,7 @@ describe('draft selected accounts', () => {
 		await db
 			.update(publishTargets)
 			.set({ approvalRevision: '0'.repeat(64) })
-			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connA)));
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
 		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
 		await patchDraft(id, { baseBody: 'new content' });
 		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
