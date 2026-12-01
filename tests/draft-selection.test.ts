@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { newId, type AppDb } from '$lib/server/db/client';
 import {
 	allowsLegacyManualResume,
@@ -23,6 +23,7 @@ import { POST as duplicatePOST } from '../src/routes/api/drafts/[id]/duplicate/+
 
 import { publishTarget } from '$lib/server/publish';
 import { POST as schedulePOST } from '../src/routes/api/drafts/[id]/schedule/+server';
+import { GET as scheduleReceiptGET } from '../src/routes/api/drafts/[id]/schedule-receipt/+server';
 import { ensureTargets, scheduleApprovedTargetsAtomically } from '$lib/server/publish-plan';
 import { currentApproval } from '$lib/server/planner';
 
@@ -868,6 +869,132 @@ describe('draft selected accounts', () => {
 		await patchDraft(id, { baseBody: 'changed after review' });
 		const edited = await readApproval(['read']);
 		expect((await edited.json()).approval.revision).toBeNull();
+	});
+
+	it('reads schedule status only for the current exact approved revision', async () => {
+		const { body } = await createDraft({
+			baseBody: 'receipt copy',
+			selectedConnectionIds: [connA, connB]
+		});
+		const id = body.draft.id;
+		expect(await approveDraft(db, id, userId)).toBeTruthy();
+		const revision = (await approvalSnapshot(db, id))!.hash;
+		const readReceipt = (query: string, scopes = ['schedule'], owner = userId, method = 'GET') => {
+			const url = new URL(`https://fleet.example/api/drafts/example/schedule-receipt?${query}`);
+			const locals = localsFor();
+			return scheduleReceiptGET({
+				params: { id },
+				url,
+				request: new Request(url, { method }),
+				locals: { ...locals, user: { ...locals.user, id: owner }, apiKeyScopes: scopes }
+			} as never) as Promise<Response>;
+		};
+		const receiptStatus = async (
+			query: string,
+			scopes = ['schedule'],
+			owner = userId,
+			method = 'GET'
+		) => {
+			const response = await readReceipt(query, scopes, owner, method);
+			return response.status;
+		};
+
+		const revisionQuery = `approvalRevision=${revision}`;
+		const empty = await readReceipt(revisionQuery);
+		expect(await empty.json()).toEqual({
+			receipt: {
+				approvalRevision: revision,
+				targets: [
+					...[connA, connB].sort().map((connectionId) => ({
+						connectionId,
+						status: 'not_scheduled',
+						scheduledFor: null
+					}))
+				]
+			}
+		});
+		expect(await receiptStatus(`${revisionQuery}&debug=1`)).toBe(400);
+		expect(await receiptStatus(revisionQuery, ['schedule'], userId, 'HEAD')).toBe(405);
+		expect(await receiptStatus(`${revisionQuery}&${revisionQuery}`)).toBe(400);
+		expect(await receiptStatus(revisionQuery, ['read'])).toBe(403);
+		expect(await receiptStatus(revisionQuery, ['write'])).toBe(403);
+		expect(await receiptStatus(revisionQuery, ['schedule'], 'another-owner')).toBe(404);
+		expect(await receiptStatus(`approvalRevision=${'0'.repeat(64)}`)).toBe(409);
+
+		const runAt = new Date(Date.now() + 60_000);
+		const partialSchedule = (await schedulePOST({
+			params: { id },
+			request: new Request('https://fleet.example/api/drafts/example/schedule', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					approvalRevision: revision,
+					connectionIds: [connA],
+					runAt: runAt.toISOString()
+				})
+			}),
+			locals: { ...localsFor(), apiKeyScopes: ['schedule'] }
+		} as never)) as Response;
+		expect(partialSchedule.status).toBe(409);
+
+		const scheduled = (await schedulePOST({
+			params: { id },
+			request: new Request('https://fleet.example/api/drafts/example/schedule', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					approvalRevision: revision,
+					connectionIds: [connA, connB],
+					runAt: runAt.toISOString()
+				})
+			}),
+			locals: { ...localsFor(), apiKeyScopes: ['schedule'] }
+		} as never)) as Response;
+		expect(scheduled.status).toBe(200);
+		const receipt = await readReceipt(`approvalRevision=${revision}`);
+		expect(receipt.headers.get('Cache-Control')).toBe('private, no-store');
+		const receiptBody = await receipt.json();
+		expect(receiptBody.receipt.targets).toEqual(
+			[connA, connB].sort().map((connectionId) => ({
+				connectionId,
+				status: 'scheduled',
+				scheduledFor: runAt.toISOString()
+			}))
+		);
+		expect(receiptBody).not.toHaveProperty('draft');
+		expect(receiptBody).not.toHaveProperty('providerError');
+
+		await db
+			.update(publishTargets)
+			.set({ status: 'unrecognized' as never, scheduledFor: null })
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+		const unusualState = await readReceipt(`approvalRevision=${revision}`);
+		expect(unusualState.status).toBe(200);
+		expect((await unusualState.json()).receipt.targets).toContainEqual({
+			connectionId: connB,
+			status: 'unknown',
+			scheduledFor: null
+		});
+
+		await db
+			.update(publishTargets)
+			.set({ status: 'scheduled', scheduledFor: runAt })
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: '0'.repeat(64) })
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: revision })
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+		await db
+			.delete(publishTargets)
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
+		await patchDraft(id, { baseBody: 'new content' });
+		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
 	});
 
 	it('does not approve a stale variant snapshot when the child changes before the approval write', async () => {
