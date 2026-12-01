@@ -46,6 +46,7 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 	const server = buildFleetSocialMcp({
 		baseUrl,
 		token,
+		readToken: 'cog_' + 'e'.repeat(64),
 		accessClientId: 'fixture-access-id',
 		accessClientSecret: 'fixture-access-secret',
 		fetchImpl
@@ -57,6 +58,10 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 	try {
 		const list = await client.listTools();
 		expect(list.tools.map((tool) => tool.name)).toEqual([
+			'list_fleet_social_drafts',
+			'list_fleet_social_delivery_queue',
+			'get_fleet_social_delivery_insights',
+			'list_fleet_social_connections',
 			'get_draft_approval',
 			'schedule_approved_draft',
 			'get_approved_schedule_receipt'
@@ -72,7 +77,11 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		expect(fetchImpl.mock.calls[0][0].toString()).toBe(
 			baseUrl + '/api/drafts/draft-a?view=approval'
 		);
-		expect(fetchImpl.mock.calls[0][1]).toMatchObject({ method: 'GET', redirect: 'error' });
+		expect(fetchImpl.mock.calls[0][1]).toMatchObject({
+			method: 'GET',
+			redirect: 'error',
+			headers: { Authorization: 'Bearer ' + token }
+		});
 		const queued = await client.callTool({ name: 'schedule_approved_draft', arguments: schedule });
 		expect(queued.structuredContent).toEqual({
 			scheduledFor: schedule.runAt,
