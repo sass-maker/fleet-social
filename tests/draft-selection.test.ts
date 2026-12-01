@@ -879,15 +879,8 @@ describe('draft selected accounts', () => {
 		const id = body.draft.id;
 		expect(await approveDraft(db, id, userId)).toBeTruthy();
 		const revision = (await approvalSnapshot(db, id))!.hash;
-		const readReceipt = (
-			query: string,
-			scopes = ['schedule'],
-			owner = userId,
-			method = 'GET'
-		) => {
-			const url = new URL(
-				`https://fleet.example/api/drafts/example/schedule-receipt?${query}`
-			);
+		const readReceipt = (query: string, scopes = ['schedule'], owner = userId, method = 'GET') => {
+			const url = new URL(`https://fleet.example/api/drafts/example/schedule-receipt?${query}`);
 			const locals = localsFor();
 			return scheduleReceiptGET({
 				params: { id },
@@ -953,12 +946,7 @@ describe('draft selected accounts', () => {
 		await db
 			.update(publishTargets)
 			.set({ approvalRevision: '0'.repeat(64) })
-			.where(
-				and(
-					eq(publishTargets.draftId, id),
-					eq(publishTargets.connectionId, connB)
-				)
-			);
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
 		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
 		await patchDraft(id, { baseBody: 'new content' });
 		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
