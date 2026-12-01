@@ -1,14 +1,18 @@
+import { eq } from 'drizzle-orm';
 import { bytesToHex, randomHex, timingSafeEqual, utf8Bytes } from '$lib/domain/bytes';
-import { readAppSetting, writeAppSetting } from './app-settings';
-import type { AppDb } from './db/client';
+import { first, type AppDb } from './db/client';
+import { appSettings } from './db/schema';
 
 export const SCHEDULE_TOKEN_PREFIX = 'sched_';
 const RAW_HEX_LEN = 64;
 const DISPLAY_PREFIX_LEN = SCHEDULE_TOKEN_PREFIX.length + 6;
+const SETTING_KEY = 'schedule_token';
 
-const HASH_KEY = 'schedule_token_hash';
-const PREFIX_KEY = 'schedule_token_prefix';
-const CREATED_KEY = 'schedule_token_created_at';
+interface StoredScheduleToken {
+	hash: string;
+	prefix: string;
+	createdAt: string;
+}
 
 export function isScheduleTokenFormat(raw: string | null | undefined): raw is string {
 	if (!raw?.startsWith(SCHEDULE_TOKEN_PREFIX)) return false;
@@ -24,24 +28,46 @@ export async function hashScheduleToken(raw: string): Promise<string> {
 	return bytesToHex(new Uint8Array(digest));
 }
 
+function parseStoredScheduleToken(value: string | undefined): StoredScheduleToken | null {
+	if (!value) return null;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		if (
+			typeof parsed !== 'object' ||
+			parsed === null ||
+			typeof (parsed as StoredScheduleToken).hash !== 'string' ||
+			!/^[0-9a-f]{64}$/.test((parsed as StoredScheduleToken).hash) ||
+			typeof (parsed as StoredScheduleToken).prefix !== 'string' ||
+			!/^sched_[0-9a-f]{6}$/.test((parsed as StoredScheduleToken).prefix) ||
+			typeof (parsed as StoredScheduleToken).createdAt !== 'string' ||
+			Number.isNaN(Date.parse((parsed as StoredScheduleToken).createdAt))
+		) {
+			return null;
+		}
+		return parsed as StoredScheduleToken;
+	} catch {
+		return null;
+	}
+}
+
 interface ScheduleTokenStatus {
 	configured: boolean;
 	prefix: string | null;
 	createdAt: Date | null;
 }
 
+async function readStoredScheduleToken(db: AppDb): Promise<StoredScheduleToken | null> {
+	const row = await first(db.select().from(appSettings).where(eq(appSettings.key, SETTING_KEY)));
+	return parseStoredScheduleToken(row?.value);
+}
+
 export async function readScheduleToken(db: AppDb): Promise<ScheduleTokenStatus> {
-	const [hash, prefix, created] = await Promise.all([
-		readAppSetting(db, HASH_KEY, { fresh: true }),
-		readAppSetting(db, PREFIX_KEY, { fresh: true }),
-		readAppSetting(db, CREATED_KEY, { fresh: true })
-	]);
-	if (!hash) return { configured: false, prefix: null, createdAt: null };
-	const parsed = created ? new Date(created) : null;
+	const stored = await readStoredScheduleToken(db);
+	if (!stored) return { configured: false, prefix: null, createdAt: null };
 	return {
 		configured: true,
-		prefix: prefix ?? `${SCHEDULE_TOKEN_PREFIX}…`,
-		createdAt: parsed && !Number.isNaN(parsed.getTime()) ? parsed : null
+		prefix: stored.prefix,
+		createdAt: new Date(stored.createdAt)
 	};
 }
 
@@ -51,20 +77,24 @@ export async function rotateScheduleToken(
 	const token = `${SCHEDULE_TOKEN_PREFIX}${randomHex(32)}`;
 	const prefix = token.slice(0, DISPLAY_PREFIX_LEN);
 	const createdAt = new Date();
-	const hash = await hashScheduleToken(token);
-	await writeAppSetting(db, HASH_KEY, hash);
-	await writeAppSetting(db, PREFIX_KEY, prefix);
-	await writeAppSetting(db, CREATED_KEY, createdAt.toISOString());
+	const value = JSON.stringify({
+		hash: await hashScheduleToken(token),
+		prefix,
+		createdAt: createdAt.toISOString()
+	});
+	await db
+		.insert(appSettings)
+		.values({ key: SETTING_KEY, value, updatedAt: createdAt })
+		.onConflictDoUpdate({ target: appSettings.key, set: { value, updatedAt: createdAt } });
 	return { token, prefix, createdAt };
 }
 
 export async function revokeScheduleToken(db: AppDb): Promise<boolean> {
-	const existing = await readScheduleToken(db);
-	if (!existing.configured) return false;
-	await writeAppSetting(db, HASH_KEY, '');
-	await writeAppSetting(db, PREFIX_KEY, '');
-	await writeAppSetting(db, CREATED_KEY, '');
-	return true;
+	const rows = await db
+		.delete(appSettings)
+		.where(eq(appSettings.key, SETTING_KEY))
+		.returning({ key: appSettings.key });
+	return rows.length > 0;
 }
 
 export async function verifyScheduleToken(
@@ -72,8 +102,8 @@ export async function verifyScheduleToken(
 	raw: string | null | undefined
 ): Promise<boolean> {
 	if (!isScheduleTokenFormat(raw)) return false;
-	const stored = await readAppSetting(db, HASH_KEY, { fresh: true });
+	const stored = await readStoredScheduleToken(db);
 	if (!stored) return false;
 	const candidate = await hashScheduleToken(raw);
-	return timingSafeEqual(utf8Bytes(stored), utf8Bytes(candidate));
+	return timingSafeEqual(utf8Bytes(stored.hash), utf8Bytes(candidate));
 }

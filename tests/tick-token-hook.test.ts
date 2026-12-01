@@ -3,7 +3,7 @@ import { createClient, type Client } from '@libsql/client/node';
 import { handle } from '../src/hooks.server';
 import { createD1Db } from '$lib/server/db/client';
 import { rotateTickToken } from '$lib/server/tick-token';
-import { rotateScheduleToken } from '$lib/server/schedule-token';
+import { revokeScheduleToken, rotateScheduleToken } from '$lib/server/schedule-token';
 import { ensureSchema } from '$lib/server/db/init-sql';
 import { rotateApiKey } from '$lib/server/api-keys';
 import { users } from '$lib/server/db/schema';
@@ -172,6 +172,23 @@ describe('bearer authorization in the request hook', () => {
 				bypassed: false
 			});
 		}
+	});
+
+	it('returns authentication failure for invalid scheduling tokens and preserves legacy keys', async () => {
+		const invalid = 'sched_' + 'f'.repeat(64);
+		expect((await request('/api/drafts', invalid, 'GET', '/api/drafts')).status).toBe(401);
+		expect(
+			(await request('/api/drafts/example?view=approval', invalid, 'GET', '/api/drafts/[id]'))
+				.status
+		).toBe(401);
+		await revokeScheduleToken(createD1Db(binding));
+		expect((await request('/api/drafts', scheduleToken, 'GET', '/api/drafts')).status).toBe(401);
+		expect(
+			await request('/api/drafts/example?view=approval', scheduleKey, 'GET', '/api/drafts/[id]')
+		).toMatchObject({
+			status: 200,
+			bypassed: true
+		});
 	});
 
 	it('lets the Settings token reach the tick', async () => {

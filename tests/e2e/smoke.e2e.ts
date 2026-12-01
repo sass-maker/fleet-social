@@ -752,8 +752,40 @@ test('approved scheduling token is separate and narrowly scoped', async () => {
 	await expect(reveal).toBeHidden();
 	await expect(page.getByTestId('schedule-token-status')).toContainText(rawToken.slice(0, 12));
 
+	const failStatusRead = '**/api/scheduler/schedule-token';
+	await page.route(failStatusRead, async (route) => {
+		if (route.request().method() === 'GET') {
+			await route.fulfill({ status: 503, contentType: 'text/plain', body: 'unavailable' });
+		} else {
+			await route.continue();
+		}
+	});
+	await page.getByLabel('New key access').selectOption('full');
+	await page
+		.getByTestId('api-key-section')
+		.getByRole('button', { name: 'Generate API key' })
+		.click();
+	await page.getByTestId('confirm-dialog-ok').click();
+	const apiKeyReveal = page.getByTestId('api-key-reveal');
+	await expect(apiKeyReveal).toBeVisible();
+	const apiKey = (await page.getByTestId('api-key-value').innerText()).trim();
+	expect(apiKey).toMatch(/^cog_[0-9a-fA-F]{64}$/);
+	await page.getByRole('button', { name: 'I have saved it' }).click();
+	await expect(page.getByTestId('schedule-token-status')).toContainText(
+		'Could not load scheduling token status'
+	);
+	await expect(
+		page.getByTestId('schedule-token-section').getByRole('button', { name: 'Retry' })
+	).toBeVisible();
+	await page.unroute(failStatusRead);
+	await page.getByTestId('schedule-token-section').getByRole('button', { name: 'Retry' }).click();
+	await expect(page.getByTestId('schedule-token-status')).toContainText(rawToken.slice(0, 12));
+
 	const origin = new URL(page.url()).origin;
 	const bearer = { Authorization: `Bearer ${rawToken}` };
+	expect(
+		(await fetch(`${origin}/api/drafts`, { headers: { Authorization: `Bearer ${apiKey}` } })).status
+	).toBe(200);
 	expect(
 		(await fetch(`${origin}/api/drafts/not-a-draft?view=approval`, { headers: bearer })).status
 	).toBe(404);

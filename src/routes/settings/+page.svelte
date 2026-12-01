@@ -172,6 +172,8 @@
 
 	async function load() {
 		const gen = ++loadGen;
+		scheduleToken = null;
+		scheduleTokenLoaded = false;
 		if (!prefsLoaded) prefsLoading = true;
 		if (!keyLoaded) keyLoading = true;
 		err = null;
@@ -303,12 +305,24 @@
 			if (gen !== loadGen) return;
 			tickToken = await res.json();
 		});
-		track(fetch('/api/scheduler/schedule-token'), async (res) => {
-			if (gen !== loadGen) return;
-			scheduleTokenLoaded = true;
-			if (!res.ok) return;
-			scheduleToken = await res.json();
-		});
+		track(
+			fetch('/api/scheduler/schedule-token').catch(() => {
+				if (gen === loadGen) scheduleTokenLoaded = true;
+				throw new Error('Could not load scheduling token status');
+			}),
+			async (res) => {
+				if (gen !== loadGen) return;
+				if (!res.ok) {
+					scheduleToken = null;
+					scheduleTokenLoaded = true;
+					return;
+				}
+				const status = await res.json();
+				if (gen !== loadGen) return;
+				scheduleToken = status;
+				scheduleTokenLoaded = true;
+			}
+		);
 		track(fetch('/api/release'), async (res) => {
 			if (!res.ok || gen !== loadGen) return;
 			if (gen !== loadGen) return;
@@ -659,15 +673,29 @@
 	async function generateScheduleToken() {
 		scheduleTokenBusy = true;
 		err = null;
+		msg = null;
 		try {
 			const res = await fetch('/api/scheduler/schedule-token', { method: 'POST' });
-			const payload = await res.json();
+			const payload = await res.json().catch(() => ({}));
 			if (!res.ok) throw new Error(payload.error || 'Could not create a scheduling token');
+			if (
+				typeof payload.token !== 'string' ||
+				typeof payload.prefix !== 'string' ||
+				typeof payload.createdAt !== 'string'
+			) {
+				throw new Error('Could not create a scheduling token');
+			}
 			scheduleTokenRevealed = payload.token;
 			scheduleTokenCopied = false;
 			scheduleTokenConfirm = null;
-			await load();
+			scheduleToken = {
+				configured: true,
+				prefix: payload.prefix,
+				createdAt: payload.createdAt
+			};
+			scheduleTokenLoaded = true;
 		} catch (e) {
+			scheduleTokenConfirm = null;
 			err = humanizeError(e instanceof Error ? e.message : 'Could not create a scheduling token');
 		} finally {
 			scheduleTokenBusy = false;
@@ -677,6 +705,7 @@
 	async function revokeScheduleToken() {
 		scheduleTokenBusy = true;
 		err = null;
+		msg = null;
 		try {
 			const res = await fetch('/api/scheduler/schedule-token', { method: 'DELETE' });
 			const payload = await res.json().catch(() => ({}));
@@ -684,9 +713,11 @@
 			scheduleTokenConfirm = null;
 			scheduleTokenRevealed = null;
 			scheduleTokenCopied = false;
+			scheduleToken = { configured: false, prefix: null, createdAt: null };
+			scheduleTokenLoaded = true;
 			msg = 'Scheduling token revoked';
-			await load();
 		} catch (e) {
+			scheduleTokenConfirm = null;
 			err = humanizeError(e instanceof Error ? e.message : 'Could not revoke the scheduling token');
 		} finally {
 			scheduleTokenBusy = false;
@@ -1246,7 +1277,14 @@
 					{/if}
 				</div>
 				<div class="flex flex-wrap gap-2">
-					{#if !scheduleTokenLoaded || !scheduleToken}
+					{#if !scheduleTokenLoaded}
+						<button
+							type="button"
+							disabled
+							class="rounded-full border border-stone-300 px-6 py-2.5 text-[13px] font-bold text-stone-400"
+							>Checking…</button
+						>
+					{:else if !scheduleToken}
 						<button
 							type="button"
 							onclick={() => void load()}

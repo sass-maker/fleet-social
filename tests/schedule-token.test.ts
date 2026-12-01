@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { eq } from 'drizzle-orm';
 import { hashApiKey } from '$lib/server/api-keys';
 import type { AppDb } from '$lib/server/db/client';
+import { appSettings } from '$lib/server/db/schema';
 import { createTestDb } from '$lib/server/db/test';
 import {
 	SCHEDULE_TOKEN_PREFIX,
@@ -33,8 +35,10 @@ describe('approved scheduling token', () => {
 		expect(token.startsWith(prefix)).toBe(true);
 		expect(createdAt).toBeInstanceOf(Date);
 		expect(await verifyScheduleToken(db, token)).toBe(true);
-		const rows = await db.select().from((await import('$lib/server/db/schema')).appSettings);
-		expect(rows.map((row) => row.value).join('|')).not.toContain(token);
+		const rows = await db.select().from(appSettings).where(eq(appSettings.key, 'schedule_token'));
+		expect(rows).toHaveLength(1);
+		expect(rows[0].value).not.toContain(token);
+		expect(Object.keys(JSON.parse(rows[0].value)).sort()).toEqual(['createdAt', 'hash', 'prefix']);
 		expect(await hashScheduleToken(token)).not.toBe(await hashApiKey(token));
 	});
 
@@ -49,5 +53,27 @@ describe('approved scheduling token', () => {
 		expect(await revokeScheduleToken(db)).toBe(true);
 		expect(await verifyScheduleToken(db, current.token)).toBe(false);
 		expect(await revokeScheduleToken(db)).toBe(false);
+	});
+
+	it('does not return a token when the atomic settings write fails', async () => {
+		const failingDb = {
+			insert: () => ({
+				values: () => ({
+					onConflictDoUpdate: async () => {
+						throw new Error('database unavailable');
+					}
+				})
+			})
+		} as unknown as AppDb;
+		await expect(rotateScheduleToken(failingDb)).rejects.toThrow('database unavailable');
+	});
+
+	it('keeps concurrent rotations to one complete active record', async () => {
+		const tokens = await Promise.all([rotateScheduleToken(db), rotateScheduleToken(db)]);
+		const accepted = await Promise.all(tokens.map(({ token }) => verifyScheduleToken(db, token)));
+		expect(accepted.filter(Boolean)).toHaveLength(1);
+		const active = await readScheduleToken(db);
+		expect(active.configured).toBe(true);
+		expect(tokens.some(({ prefix }) => prefix === active.prefix)).toBe(true);
 	});
 });

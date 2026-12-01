@@ -213,12 +213,6 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 		bearer !== null || (event.request.headers.get('x-api-key')?.trim() ?? '') !== '';
 	const admin = hasCredential ? await getAdminUser(db) : null;
 	const scheduleTokenPresented = isScheduleTokenFormat(bearer);
-	if (
-		scheduleTokenPresented &&
-		!isScheduleTokenRoute(event.request.method, event.route.id, event.url)
-	) {
-		return deny(path, 403, { error: 'Insufficient scope' }, secureRequest);
-	}
 
 	const session = await getSessionUser(db, appEnv, raw);
 	event.locals.user = session?.user ?? null;
