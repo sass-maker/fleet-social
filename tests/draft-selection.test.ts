@@ -966,7 +966,31 @@ describe('draft selected accounts', () => {
 
 		await db
 			.update(publishTargets)
+			.set({ status: 'unrecognized' as never, scheduledFor: null })
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+		const unusualState = await readReceipt(`approvalRevision=${revision}`);
+		expect(unusualState.status).toBe(200);
+		expect((await unusualState.json()).receipt.targets).toContainEqual({
+			connectionId: connB,
+			status: 'unknown',
+			scheduledFor: null
+		});
+
+		await db
+			.update(publishTargets)
+			.set({ status: 'scheduled', scheduledFor: runAt })
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+		await db
+			.update(publishTargets)
 			.set({ approvalRevision: '0'.repeat(64) })
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: revision })
+			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
+		await db
+			.delete(publishTargets)
 			.where(and(eq(publishTargets.draftId, id), eq(publishTargets.connectionId, connB)));
 		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
 		await patchDraft(id, { baseBody: 'new content' });
