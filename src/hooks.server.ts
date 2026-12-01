@@ -43,6 +43,7 @@ import { securityHeadersFor } from '$lib/server/security-headers';
 import { isPinnedAppUrl } from '$lib/domain/app-url';
 import { readStoredAppUrl, rememberAppUrl } from '$lib/server/app-settings';
 import { verifyTickToken } from '$lib/server/tick-token';
+import { isScheduleTokenFormat, verifyScheduleToken } from '$lib/server/schedule-token';
 import {
 	isRateLimitedPath,
 	rateLimitKey,
@@ -86,6 +87,13 @@ function deny(path: string, status: number, body: unknown, secure: boolean, loca
 		return withPageSecurity(path, new Response(null, { status, headers: { location } }), secure);
 	}
 	return withPageSecurity(path, json(body, { status }), secure);
+}
+
+function isScheduleTokenRoute(method: string, route: string | null, url: URL): boolean {
+	if (method === 'GET' && route === '/api/drafts/[id]') {
+		return url.searchParams.size === 1 && url.searchParams.get('view') === 'approval';
+	}
+	return method === 'POST' && route === '/api/drafts/[id]/schedule' && url.search === '';
 }
 
 let lastLocalTickAt = 0;
@@ -204,6 +212,7 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 	const hasCredential =
 		bearer !== null || (event.request.headers.get('x-api-key')?.trim() ?? '') !== '';
 	const admin = hasCredential ? await getAdminUser(db) : null;
+	const scheduleTokenPresented = isScheduleTokenFormat(bearer);
 
 	const session = await getSessionUser(db, appEnv, raw);
 	event.locals.user = session?.user ?? null;
@@ -218,14 +227,23 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 		});
 	}
 
-	if (secretMatches(bearer, appEnv.API_TOKEN)) {
+	const scheduleTokenValid = scheduleTokenPresented && (await verifyScheduleToken(db, bearer));
+	if (scheduleTokenValid) {
+		const row = admin ?? (await getAdminUser(db));
+		if (row) {
+			event.locals.user = asMachineUser(row);
+			event.locals.authMethod = 'bearer';
+			event.locals.apiKeyScopes = ['schedule'];
+		}
+	}
+	if (!scheduleTokenPresented && secretMatches(bearer, appEnv.API_TOKEN)) {
 		// Without an account row a machine token has nothing to act as.
 		const row = admin ?? (await getAdminUser(db));
 		if (row) {
 			event.locals.user = asMachineUser(row);
 			event.locals.authMethod = 'bearer';
 		}
-	} else if (!event.locals.user) {
+	} else if (!scheduleTokenPresented && !event.locals.user) {
 		// Personal API key: `Authorization: Bearer cog_…` or the `X-API-Key`
 		// header (never query strings — they leak into logs). Cookie sessions
 		// win when both are present. Format-gated before any hashing or D1
@@ -275,14 +293,7 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 	}
 
 	if (event.locals.apiKeyScopes?.length === 1 && event.locals.apiKeyScopes[0] === 'schedule') {
-		const method = event.request.method;
-		const route = event.route.id;
-		const readsApproval =
-			method === 'GET' &&
-			route === '/api/drafts/[id]' &&
-			event.url.searchParams.get('view') === 'approval';
-		const schedulesApprovedDraft = method === 'POST' && route === '/api/drafts/[id]/schedule';
-		if (!readsApproval && !schedulesApprovedDraft) {
+		if (!isScheduleTokenRoute(event.request.method, event.route.id, event.url)) {
 			return deny(path, 403, { error: 'Insufficient scope' }, secureRequest);
 		}
 	}

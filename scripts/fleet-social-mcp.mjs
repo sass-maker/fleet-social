@@ -57,8 +57,8 @@ export function buildFleetSocialMcp({
 	) {
 		throw new Error('Set FLEET_SOCIAL_BASE_URL to the HTTPS origin of your Fleet Social instance.');
 	}
-	if (!/^cog_[a-fA-F0-9]{64}$/.test(token ?? '')) {
-		throw new Error('Set FLEET_SOCIAL_MCP_SCHEDULE_KEY to an approved-scheduling key.');
+	if (!/^(?:cog|sched)_[a-fA-F0-9]{64}$/.test(token ?? '')) {
+		throw new Error('Set FLEET_SOCIAL_MCP_SCHEDULE_KEY to an approved-scheduling key or token.');
 	}
 	if (Boolean(accessClientId) !== Boolean(accessClientSecret)) {
 		throw new Error('Configure both Cloudflare Access service-token values or neither.');

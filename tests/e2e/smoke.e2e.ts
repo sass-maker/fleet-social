@@ -735,6 +735,87 @@ test('api key works logged out, stays out of key management', async () => {
 	expect((await fetch(`${origin}/api/drafts`, { headers: keyed })).status).toBe(401);
 });
 
+test('approved scheduling token is separate and narrowly scoped', async () => {
+	test.setTimeout(120_000);
+	await page.goto('/settings');
+	await expect(page.getByTestId('schedule-token-section')).toBeVisible();
+	await expect(page.getByTestId('schedule-token-status')).toContainText(
+		'No approved-scheduling token is active'
+	);
+	await page.getByTestId('schedule-token-generate').click();
+	await page.getByTestId('confirm-dialog-ok').click();
+	const reveal = page.getByTestId('schedule-token-reveal');
+	await expect(reveal).toBeVisible();
+	const rawToken = (await page.getByTestId('schedule-token-value').innerText()).trim();
+	expect(rawToken).toMatch(/^sched_[0-9a-fA-F]{64}$/);
+	await page.getByRole('button', { name: 'I have saved it' }).click();
+	await expect(reveal).toBeHidden();
+	await expect(page.getByTestId('schedule-token-status')).toContainText(rawToken.slice(0, 12));
+
+	const failStatusRead = '**/api/scheduler/schedule-token';
+	await page.route(failStatusRead, async (route) => {
+		if (route.request().method() === 'GET') {
+			await route.fulfill({ status: 503, contentType: 'text/plain', body: 'unavailable' });
+		} else {
+			await route.continue();
+		}
+	});
+	await page.getByLabel('New key access').selectOption('full');
+	await page
+		.getByTestId('api-key-section')
+		.getByRole('button', { name: 'Generate API key' })
+		.click();
+	await page.getByTestId('confirm-dialog-ok').click();
+	const apiKeyReveal = page.getByTestId('api-key-reveal');
+	await expect(apiKeyReveal).toBeVisible();
+	const apiKey = (await page.getByTestId('api-key-value').innerText()).trim();
+	expect(apiKey).toMatch(/^cog_[0-9a-fA-F]{64}$/);
+	await page.getByRole('button', { name: 'I have saved it' }).click();
+	await expect(page.getByTestId('schedule-token-status')).toContainText(
+		'Could not load scheduling token status'
+	);
+	await expect(
+		page.getByTestId('schedule-token-section').getByRole('button', { name: 'Retry' })
+	).toBeVisible();
+	await page.unroute(failStatusRead);
+	await page.getByTestId('schedule-token-section').getByRole('button', { name: 'Retry' }).click();
+	await expect(page.getByTestId('schedule-token-status')).toContainText(rawToken.slice(0, 12));
+
+	const origin = new URL(page.url()).origin;
+	const bearer = { Authorization: `Bearer ${rawToken}` };
+	expect(
+		(await fetch(`${origin}/api/drafts`, { headers: { Authorization: `Bearer ${apiKey}` } })).status
+	).toBe(200);
+	expect(
+		(await fetch(`${origin}/api/drafts/not-a-draft?view=approval`, { headers: bearer })).status
+	).toBe(404);
+	expect(
+		(
+			await fetch(`${origin}/api/drafts/not-a-draft/schedule`, {
+				method: 'POST',
+				headers: { ...bearer, 'Content-Type': 'application/json' },
+				body: JSON.stringify({})
+			})
+		).status
+	).toBe(404);
+	for (const response of [
+		await fetch(`${origin}/api/drafts`, { headers: bearer }),
+		await fetch(`${origin}/api/key`, { headers: bearer }),
+		await fetch(`${origin}/api/drafts/not-a-draft/publish`, { method: 'POST', headers: bearer })
+	]) {
+		expect(response.status).toBe(403);
+	}
+
+	await page.getByTestId('schedule-token-section').getByRole('button', { name: 'Revoke' }).click();
+	await page.getByTestId('confirm-dialog-ok').click();
+	await expect(page.getByTestId('schedule-token-status')).toContainText(
+		'No approved-scheduling token is active'
+	);
+	expect(
+		(await fetch(`${origin}/api/drafts/not-a-draft?view=approval`, { headers: bearer })).status
+	).toBe(401);
+});
+
 test('composer chrome: counts, thread cards and override tabs', async () => {
 	await page.goto('/compose');
 	await selectFleetProject(page);

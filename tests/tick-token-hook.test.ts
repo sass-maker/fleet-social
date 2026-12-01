@@ -3,6 +3,7 @@ import { createClient, type Client } from '@libsql/client/node';
 import { handle } from '../src/hooks.server';
 import { createD1Db } from '$lib/server/db/client';
 import { rotateTickToken } from '$lib/server/tick-token';
+import { revokeScheduleToken, rotateScheduleToken } from '$lib/server/schedule-token';
 import { ensureSchema } from '$lib/server/db/init-sql';
 import { rotateApiKey } from '$lib/server/api-keys';
 import { users } from '$lib/server/db/schema';
@@ -52,6 +53,7 @@ describe('bearer authorization in the request hook', () => {
 	let binding: D1Database;
 	let tickToken = '';
 	let scheduleKey = '';
+	let scheduleToken = '';
 	let close: () => void;
 
 	beforeAll(async () => {
@@ -61,6 +63,7 @@ describe('bearer authorization in the request hook', () => {
 		await ensureSchema(binding);
 		const db = createD1Db(binding);
 		tickToken = (await rotateTickToken(db)).token;
+		scheduleToken = (await rotateScheduleToken(db)).token;
 		const now = new Date();
 		await db.insert(users).values({
 			id: 'test-owner',
@@ -143,6 +146,49 @@ describe('bearer authorization in the request hook', () => {
 		expect(
 			await request(draft + '/publish', scheduleKey, 'POST', route + '/publish')
 		).toMatchObject({ status: 403, bypassed: false });
+	});
+
+	it('limits the separate scheduling token to the exact approval and schedule routes', async () => {
+		const draft = '/api/drafts/example';
+		const route = '/api/drafts/[id]';
+		expect(await request(draft + '?view=approval', scheduleToken, 'GET', route)).toMatchObject({
+			status: 200,
+			bypassed: true
+		});
+		expect(
+			await request(draft + '/schedule', scheduleToken, 'POST', route + '/schedule')
+		).toMatchObject({ status: 200, bypassed: true });
+		for (const [path, method, routeId] of [
+			[draft, 'GET', route],
+			[draft + '?view=approval&extra=1', 'GET', route],
+			[draft + '?view=content', 'GET', route],
+			[draft + '/schedule?extra=1', 'POST', route + '/schedule'],
+			[draft + '/schedule', 'GET', route + '/schedule'],
+			[draft + '/publish', 'POST', route + '/publish'],
+			['/api/account', 'GET', '/api/account']
+		] as const) {
+			expect(await request(path, scheduleToken, method, routeId)).toMatchObject({
+				status: 403,
+				bypassed: false
+			});
+		}
+	});
+
+	it('returns authentication failure for invalid scheduling tokens and preserves legacy keys', async () => {
+		const invalid = 'sched_' + 'f'.repeat(64);
+		expect((await request('/api/drafts', invalid, 'GET', '/api/drafts')).status).toBe(401);
+		expect(
+			(await request('/api/drafts/example?view=approval', invalid, 'GET', '/api/drafts/[id]'))
+				.status
+		).toBe(401);
+		await revokeScheduleToken(createD1Db(binding));
+		expect((await request('/api/drafts', scheduleToken, 'GET', '/api/drafts')).status).toBe(401);
+		expect(
+			await request('/api/drafts/example?view=approval', scheduleKey, 'GET', '/api/drafts/[id]')
+		).toMatchObject({
+			status: 200,
+			bypassed: true
+		});
 	});
 
 	it('lets the Settings token reach the tick', async () => {
