@@ -1,6 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { connections, drafts, publishTargets, users } from '$lib/server/db/schema';
 import { createTestDb, TEST_ENV } from '$lib/server/db/test';
 import { buildFleetSocialMcp } from '../scripts/fleet-social-mcp.mjs';
@@ -138,6 +138,23 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 			name: 'list_fleet_social_delivery_queue',
 			arguments: {}
 		});
+		await db.insert(drafts).values({
+			id: 'owner-failed-draft',
+			userId: user.id,
+			baseBody: 'private-mcp-copy',
+			status: 'failed',
+			createdAt: now,
+			updatedAt: now
+		});
+		await db.insert(publishTargets).values({
+			id: 'owner-failed-delivery',
+			draftId: 'owner-failed-draft',
+			connectionId: 'owner-connection',
+			status: 'failed',
+			errorMessage: 'private-mcp-provider-error',
+			createdAt: now,
+			updatedAt: now
+		});
 		const insightResult = await client.callTool({
 			name: 'get_fleet_social_delivery_insights',
 			arguments: { days: 90 }
@@ -163,7 +180,8 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 		});
 		expect(insightResult.structuredContent).toMatchObject({
 			range: { days: 90, bucket: 'week' },
-			totals: { scheduled: 1 }
+			totals: { scheduled: 1, failed: 1 },
+			failures: [{ count: 1 }]
 		});
 		expect(accountsResult.structuredContent).toEqual({
 			connections: [
@@ -182,6 +200,11 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 			'/api/mcp/insights?days=90',
 			'/api/mcp/connections'
 		]);
+		for (const response of [draftResult, queueResult, insightResult, accountsResult]) {
+			expect(response.content).toEqual([
+				{ type: 'text', text: JSON.stringify(response.structuredContent) }
+			]);
+		}
 		expect(JSON.stringify([draftResult, queueResult, insightResult, accountsResult])).not.toMatch(
 			/private-mcp|other-/
 		);
@@ -208,4 +231,36 @@ it('exposes no scheduling tools when configured only with a read key', async () 
 	}
 	expect(() => buildFleetSocialMcp({ baseUrl: endpoint, readToken: scheduleToken })).toThrow();
 	expect(() => buildFleetSocialMcp({ baseUrl: endpoint, readToken, token: readToken })).toThrow();
+});
+
+it('sanitizes transport, scope, service and schema failures in workspace reads', async () => {
+	const fetchImpl = vi
+		.fn<typeof fetch>()
+		.mockRejectedValueOnce(new Error('private-mcp-transport'))
+		.mockResolvedValueOnce(Response.json({ error: 'private-mcp-auth' }, { status: 401 }))
+		.mockResolvedValueOnce(Response.json({ error: 'private-mcp-scope' }, { status: 403 }))
+		.mockResolvedValueOnce(Response.json({ error: 'private-mcp-service' }, { status: 503 }))
+		.mockResolvedValueOnce(Response.json({ unrecognized: 'private-mcp-schema' }));
+	const server = buildFleetSocialMcp({ baseUrl: endpoint, readToken, fetchImpl });
+	const client = new Client({ name: 'fleet-social-reads-error-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	try {
+		await server.connect(serverTransport);
+		await client.connect(clientTransport);
+		for (const message of [
+			'Fleet Social workspace reads are unavailable.',
+			'Fleet Social workspace reads require a valid read-only API key.',
+			'Fleet Social workspace reads require a valid read-only API key.',
+			'Fleet Social could not read that workspace view.',
+			'Fleet Social returned an unexpected workspace response.'
+		]) {
+			const response = await client.callTool({ name: 'list_fleet_social_drafts', arguments: {} });
+			expect(response.isError).toBe(true);
+			expect(response.content).toEqual([{ type: 'text', text: message }]);
+			expect(response.structuredContent).toBeUndefined();
+		}
+	} finally {
+		await client.close();
+		await server.close();
+	}
 });

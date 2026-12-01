@@ -176,7 +176,7 @@ export function buildFleetSocialMcp({
 			if ('isError' in data && Array.isArray(data.content)) {
 				return /** @type {import('@modelcontextprotocol/sdk/types.js').CallToolResult} */ (data);
 			}
-			return { ...message('Fleet Social workspace data loaded.'), structuredContent: data };
+			return { ...message(JSON.stringify(data)), structuredContent: data };
 		});
 	}
 	if (!token) return server;

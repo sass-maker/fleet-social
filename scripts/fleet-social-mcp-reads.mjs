@@ -72,6 +72,7 @@ export function registerFleetSocialWorkspaceReads(server, read) {
 			description:
 				'Read recent draft titles, project attribution, approval dates, and draft status.',
 			inputSchema: { limit },
+			outputSchema: drafts,
 			annotations
 		},
 		({ limit }) => read('/api/mcp/drafts?limit=' + limit, drafts)
@@ -84,6 +85,7 @@ export function registerFleetSocialWorkspaceReads(server, read) {
 			description:
 				'Read destination and draft IDs, platform, scheduled time, and delivery state for recent and queued deliveries.',
 			inputSchema: { limit },
+			outputSchema: queue,
 			annotations
 		},
 		({ limit }) => read('/api/mcp/queue?limit=' + limit, queue)
@@ -96,6 +98,7 @@ export function registerFleetSocialWorkspaceReads(server, read) {
 			description:
 				'Read aggregate delivery counts, trends, and categorized failures for the selected period.',
 			inputSchema: { days: windowDays.default(30) },
+			outputSchema: insights,
 			annotations
 		},
 		({ days }) => read('/api/mcp/insights?days=' + days, insights)
@@ -107,6 +110,7 @@ export function registerFleetSocialWorkspaceReads(server, read) {
 			title: 'List connected Fleet Social accounts',
 			description: 'Read connected account IDs, handles, platform, and connection status.',
 			inputSchema: {},
+			outputSchema: connections,
 			annotations
 		},
 		() => read('/api/mcp/connections', connections)

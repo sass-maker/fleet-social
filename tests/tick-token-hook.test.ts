@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createClient, type Client } from '@libsql/client/node';
 import { handle } from '../src/hooks.server';
+import { GET as workspaceGET } from '../src/routes/api/mcp/[view]/+server';
 import { createD1Db } from '$lib/server/db/client';
 import { rotateTickToken } from '$lib/server/tick-token';
 import { revokeScheduleToken, rotateScheduleToken } from '$lib/server/schedule-token';
@@ -82,7 +83,8 @@ describe('bearer authorization in the request hook', () => {
 		path: string,
 		bearer?: string,
 		method = 'POST',
-		routeId = path
+		routeId = path,
+		workspaceView?: string
 	): Promise<{ bypassed: boolean; status: number; body: string }> {
 		let bypassed = false;
 		const url = new URL(`https://cogsend.example.com${path}`);
@@ -115,14 +117,15 @@ describe('bearer authorization in the request hook', () => {
 					ctx: { waitUntil: () => {}, passThroughOnException: () => {} }
 				},
 				fetch: async () => new Response('ok'),
-				params: {},
+				params: workspaceView ? { view: workspaceView } : {},
 				route: { id: routeId },
 				setHeaders: {}
 			},
 			// The hook is what we are testing: reaching this means the request was
 			// authorized and handed to the route.
-			resolve: async () => {
+			resolve: async (event: Parameters<typeof workspaceGET>[0]) => {
 				bypassed = true;
+				if (workspaceView) return workspaceGET(event);
 				return new Response('routed', { status: 200 });
 			}
 		} as never);
@@ -213,5 +216,33 @@ describe('bearer authorization in the request hook', () => {
 		expect((await request('/api/internal/tick')).status).toBe(401);
 		expect((await request('/api/internal/tick', 'tick_' + 'f'.repeat(64))).status).toBe(401);
 		expect((await request('/api/internal/tick', 'wrong-token')).status).toBe(401);
+	});
+
+	it('allows workspace MCP reads only for a currently valid read-only bearer', async () => {
+		const route = '/api/mcp/[view]';
+		const drafts = '/api/mcp/drafts';
+		expect(await request(drafts, undefined, 'GET', route, 'drafts')).toMatchObject({
+			status: 401,
+			bypassed: false
+		});
+		expect(await request(drafts, API_TOKEN, 'GET', route, 'drafts')).toMatchObject({
+			status: 403,
+			bypassed: true
+		});
+		expect(await request(drafts, scheduleKey, 'GET', route, 'drafts')).toMatchObject({
+			status: 403,
+			bypassed: false
+		});
+
+		const db = createD1Db(binding);
+		const key = (await rotateApiKey(db, 'test-owner', ['read'])).raw;
+		const result = await request(drafts, key, 'GET', route, 'drafts');
+		expect(result.status).toBe(200);
+		expect(JSON.parse(result.body)).toEqual({ drafts: [], hasMore: false });
+		expect((await request('/api/mcp/unknown', key, 'GET', route, 'unknown')).status).toBe(404);
+
+		const fullKey = (await rotateApiKey(db, 'test-owner', ['read', 'write'])).raw;
+		expect((await request(drafts, fullKey, 'GET', route, 'drafts')).status).toBe(403);
+		expect((await request(drafts, key, 'GET', route, 'drafts')).status).toBe(401);
 	});
 });
