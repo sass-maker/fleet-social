@@ -25,6 +25,34 @@ const scheduleResult = z.object({
 		.min(1)
 		.max(10)
 });
+const scheduleReceiptResult = z.object({
+	receipt: z.object({
+		approvalRevision: revision,
+		targets: z
+			.array(
+				z.object({
+					connectionId: entityId,
+					status: z.enum([
+						'not_scheduled',
+						'pending',
+						'scheduled',
+						'publishing',
+						'published',
+						'failed',
+						'cancelled',
+						'uncertain',
+						'unknown'
+					]),
+					scheduledFor: z.union([dateTime, z.null()])
+				})
+			)
+			.max(50)
+			.refine(
+				(targets) => new Set(targets.map((target) => target.connectionId)).size === targets.length,
+				'Expected each approved destination once'
+			)
+	})
+});
 
 /** @type {Record<number, string>} */
 const errors = {
@@ -68,7 +96,7 @@ export function buildFleetSocialMcp({
 		{ name: 'fleet-social', version: '0.1.0' },
 		{
 			instructions:
-				'Use get_draft_approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social.'
+				'Use get_draft_approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social. Use get_approved_schedule_receipt to read schedule status for that same current approval revision.'
 		}
 	);
 
@@ -186,6 +214,36 @@ export function buildFleetSocialMcp({
 				);
 			}
 			return { ...message('Fleet Social queued the approved draft.'), structuredContent: result };
+		}
+	);
+
+	server.registerTool(
+		'get_approved_schedule_receipt',
+		{
+			title: 'Read approved schedule status',
+			description:
+				'Read status and scheduled time for the exact destinations in one current identity-verified approval. This does not expose draft content or provider errors.',
+			inputSchema: { draftId: entityId, approvalRevision: revision },
+			annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
+		},
+		async ({ draftId, approvalRevision }) => {
+			const path =
+				'/api/drafts/' +
+				draftId +
+				'/schedule-receipt?approvalRevision=' +
+				encodeURIComponent(approvalRevision);
+			const result = await call(path, scheduleReceiptResult);
+			if ('isError' in result) return result;
+			if (result.receipt.approvalRevision !== approvalRevision) {
+				return message(
+					'Fleet Social returned a receipt for a different approval. Check the draft before relying on its status.',
+					true
+				);
+			}
+			return {
+				...message('Schedule status is current for this approved revision.'),
+				structuredContent: result.receipt
+			};
 		}
 	);
 	return server;

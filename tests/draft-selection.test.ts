@@ -23,6 +23,7 @@ import { POST as duplicatePOST } from '../src/routes/api/drafts/[id]/duplicate/+
 
 import { publishTarget } from '$lib/server/publish';
 import { POST as schedulePOST } from '../src/routes/api/drafts/[id]/schedule/+server';
+import { GET as scheduleReceiptGET } from '../src/routes/api/drafts/[id]/schedule-receipt/+server';
 import { ensureTargets, scheduleApprovedTargetsAtomically } from '$lib/server/publish-plan';
 import { currentApproval } from '$lib/server/planner';
 
@@ -868,6 +869,92 @@ describe('draft selected accounts', () => {
 		await patchDraft(id, { baseBody: 'changed after review' });
 		const edited = await readApproval(['read']);
 		expect((await edited.json()).approval.revision).toBeNull();
+	});
+
+	it('reads schedule status only for the current exact approved revision', async () => {
+		const { body } = await createDraft({
+			baseBody: 'receipt copy',
+			selectedConnectionIds: [connA, connB]
+		});
+		const id = body.draft.id;
+		expect(await approveDraft(db, id, userId)).toBeTruthy();
+		const revision = (await approvalSnapshot(db, id))!.hash;
+		const readReceipt = (
+			query: string,
+			scopes = ['schedule'],
+			owner = userId,
+			method = 'GET'
+		) => {
+			const url = new URL(`https://fleet.example/api/drafts/example/schedule-receipt?${query}`);
+			return scheduleReceiptGET({
+				params: { id },
+				url,
+				request: new Request(url, { method }),
+				locals: { ...localsFor(), user: { ...localsFor().user, id: owner }, apiKeyScopes: scopes }
+			} as never) as Promise<Response>;
+		};
+
+		const empty = await readReceipt(`approvalRevision=${revision}`);
+		expect(await empty.json()).toEqual({
+			receipt: {
+				approvalRevision: revision,
+				targets: [
+					{ connectionId: connA, status: 'not_scheduled', scheduledFor: null },
+					{ connectionId: connB, status: 'not_scheduled', scheduledFor: null }
+				]
+			}
+		});
+		expect((await readReceipt(`approvalRevision=${revision}&debug=1`)).status).toBe(400);
+		expect((await readReceipt(`approvalRevision=${revision}`, ['schedule'], userId, 'HEAD')).status).toBe(
+			405
+		);
+		expect((await readReceipt(`approvalRevision=${revision}&approvalRevision=${revision}`)).status).toBe(
+			400
+		);
+		expect((await readReceipt(`approvalRevision=${revision}`, ['read'])).status).toBe(403);
+		expect((await readReceipt(`approvalRevision=${revision}`, ['write'])).status).toBe(403);
+		expect((await readReceipt(`approvalRevision=${revision}`, ['schedule'], 'another-owner')).status).toBe(
+			404
+		);
+		expect((await readReceipt(`approvalRevision=${'0'.repeat(64)}`)).status).toBe(409);
+
+		const runAt = new Date(Date.now() + 60_000);
+		const scheduled = (await schedulePOST({
+			params: { id },
+			request: new Request('https://fleet.example/api/drafts/example/schedule', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					approvalRevision: revision,
+					connectionIds: [connA, connB],
+					runAt: runAt.toISOString()
+				})
+			}),
+			locals: { ...localsFor(), apiKeyScopes: ['schedule'] }
+		} as never)) as Response;
+		expect(scheduled.status).toBe(200);
+		const receipt = await readReceipt(`approvalRevision=${revision}`);
+		expect(receipt.headers.get('Cache-Control')).toBe('private, no-store');
+		const receiptBody = await receipt.json();
+		expect(receiptBody.receipt.targets).toEqual([
+			{ connectionId: connA, status: 'scheduled', scheduledFor: runAt.toISOString() },
+			{ connectionId: connB, status: 'scheduled', scheduledFor: runAt.toISOString() }
+		]);
+		expect(receiptBody).not.toHaveProperty('draft');
+		expect(receiptBody).not.toHaveProperty('providerError');
+
+		await db
+			.update(publishTargets)
+			.set({ approvalRevision: '0'.repeat(64) })
+			.where(
+				and(
+					eq(publishTargets.draftId, id),
+					eq(publishTargets.connectionId, connB)
+				)
+			);
+		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
+		await patchDraft(id, { baseBody: 'new content' });
+		expect((await readReceipt(`approvalRevision=${revision}`)).status).toBe(409);
 	});
 
 	it('does not approve a stale variant snapshot when the child changes before the approval write', async () => {

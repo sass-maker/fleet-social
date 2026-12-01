@@ -26,6 +26,22 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 				targets: [{ id: 'target-a', connectionId: 'destination-a', privateField: 'not exposed' }]
 			})
 		)
+		.mockResolvedValueOnce(
+			Response.json({
+				receipt: {
+					approvalRevision: approval.revision,
+					targets: [
+						{
+							connectionId: 'destination-a',
+							status: 'scheduled',
+							scheduledFor: schedule.runAt,
+							providerError: 'not exposed'
+						}
+					]
+				},
+				privateField: 'not exposed'
+			})
+		)
 		.mockResolvedValueOnce(Response.json({ detail: 'not exposed' }, { status: 409 }));
 	const server = buildFleetSocialMcp({
 		baseUrl,
@@ -42,8 +58,12 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		const list = await client.listTools();
 		expect(list.tools.map((tool) => tool.name)).toEqual([
 			'get_draft_approval',
-			'schedule_approved_draft'
+			'schedule_approved_draft',
+			'get_approved_schedule_receipt'
 		]);
+		expect(
+			list.tools.find((tool) => tool.name === 'get_approved_schedule_receipt')?.annotations
+		).toMatchObject({ readOnlyHint: true, idempotentHint: true, openWorldHint: false });
 		const read = await client.callTool({
 			name: 'get_draft_approval',
 			arguments: { draftId: schedule.draftId }
@@ -53,7 +73,6 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 			baseUrl + '/api/drafts/draft-a?view=approval'
 		);
 		expect(fetchImpl.mock.calls[0][1]).toMatchObject({ method: 'GET', redirect: 'error' });
-
 		const queued = await client.callTool({ name: 'schedule_approved_draft', arguments: schedule });
 		expect(queued.structuredContent).toEqual({
 			scheduledFor: schedule.runAt,
@@ -73,6 +92,25 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		const { draftId, ...body } = schedule;
 		expect(draftId).toBe('draft-a');
 		expect(JSON.parse(options?.body as string)).toEqual(body);
+		const receipt = await client.callTool({
+			name: 'get_approved_schedule_receipt',
+			arguments: { draftId: schedule.draftId, approvalRevision: approval.revision }
+		});
+		expect(receipt.structuredContent).toEqual({
+			approvalRevision: approval.revision,
+			targets: [
+				{
+					connectionId: 'destination-a',
+					status: 'scheduled',
+					scheduledFor: schedule.runAt
+				}
+			]
+		});
+		expect(JSON.stringify(receipt)).not.toContain('not exposed');
+		expect(fetchImpl.mock.calls[2][0].toString()).toBe(
+			baseUrl + '/api/drafts/draft-a/schedule-receipt?approvalRevision=' + approval.revision
+		);
+		expect(fetchImpl.mock.calls[2][1]).toMatchObject({ method: 'GET', redirect: 'error' });
 
 		const stale = await client.callTool({ name: 'schedule_approved_draft', arguments: schedule });
 		expect(stale.isError).toBe(true);
@@ -86,7 +124,7 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		});
 		expect(overCap.isError).toBe(true);
 		expect(JSON.stringify(overCap)).toContain('at most 10');
-		expect(fetchImpl).toHaveBeenCalledTimes(3);
+		expect(fetchImpl).toHaveBeenCalledTimes(4);
 	} finally {
 		await client.close();
 		await server.close();
@@ -106,8 +144,41 @@ it('continues to accept existing schedule-scoped API keys', async () => {
 	try {
 		expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
 			'get_draft_approval',
-			'schedule_approved_draft'
+			'schedule_approved_draft',
+			'get_approved_schedule_receipt'
 		]);
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('rejects a schedule receipt for a different approval revision', async () => {
+	const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+		Response.json({
+			receipt: {
+				approvalRevision: 'b'.repeat(64),
+				targets: [{ connectionId: 'destination-a', status: 'published', scheduledFor: null }]
+			}
+		})
+	);
+	const server = buildFleetSocialMcp({
+		baseUrl: 'https://social.invalid',
+		token: 'sched_' + 'f'.repeat(64),
+		fetchImpl
+	});
+	const client = new Client({ name: 'fleet-social-receipt-revision-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	try {
+		const result = await client.callTool({
+			name: 'get_approved_schedule_receipt',
+			arguments: { draftId: 'draft-a', approvalRevision: 'a'.repeat(64) }
+		});
+		expect(result.isError).toBe(true);
+		expect(JSON.stringify(result)).not.toContain('destination-a');
+		expect(JSON.stringify(result)).not.toContain('published');
 	} finally {
 		await client.close();
 		await server.close();
