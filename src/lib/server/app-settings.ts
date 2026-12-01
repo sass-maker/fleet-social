@@ -16,7 +16,8 @@
  * isolates, and a write only updates the cache of the isolate that made it —
  * without one, a rename would never reach the others. The cache is keyed weakly
  * so a value cannot outlive the binding it came from (tests, hot reloads).
- * Security-relevant reads (the tick and scheduling tokens) pass `fresh` and skip it.
+ * Security-relevant tick-token reads pass `fresh` and skip it. The scheduling
+ * token owns one atomic row and reads it directly.
  */
 import { eq } from 'drizzle-orm';
 import {
