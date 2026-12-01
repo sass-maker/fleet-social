@@ -894,7 +894,10 @@ describe('draft selected accounts', () => {
 			scopes = ['schedule'],
 			owner = userId,
 			method = 'GET'
-		) => (await readReceipt(query, scopes, owner, method)).status;
+		) => {
+			const response = await readReceipt(query, scopes, owner, method);
+			return response.status;
+		};
 
 		const revisionQuery = `approvalRevision=${revision}`;
 		const empty = await readReceipt(revisionQuery);
