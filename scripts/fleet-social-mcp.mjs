@@ -3,6 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { registerFleetSocialWorkspaceReads } from './fleet-social-mcp-reads.mjs';
+import { validateCopyAcrossPlatforms } from '../src/lib/domain/validation/text.js';
 
 const entityId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
 const approvedDestinationIds = z
@@ -69,6 +70,37 @@ function message(text, isError = false) {
 	return { content: [{ type: /** @type {const} */ ('text'), text }], isError };
 }
 
+/**
+ * @param {string} instructions
+ */
+function createFleetSocialServer(instructions) {
+	const server = new McpServer({ name: 'fleet-social', version: '0.2.0' }, { instructions });
+	server.registerTool(
+		'validate_fleet_social_copy',
+		{
+			title: 'Check Fleet Social copy limits',
+			description:
+				'Validate supplied text for one post or thread segment using Fleet Social’s Bluesky, Mastodon, LinkedIn, Threads and X character rules. Runs locally without an account, content upload, draft changes or scheduling.',
+			inputSchema: {
+				text: z.string().min(1).max(20_000),
+				mastodonMaxCharacters: z.number().int().min(1).max(20_000).optional()
+			},
+			annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
+		},
+		({ text, mastodonMaxCharacters }) => {
+			const result = validateCopyAcrossPlatforms(text, mastodonMaxCharacters);
+			return { ...message(JSON.stringify(result)), structuredContent: result };
+		}
+	);
+	return server;
+}
+
+export function buildFleetSocialOfflineMcp() {
+	return createFleetSocialServer(
+		'Check supplied post copy locally. Workspace reads and scheduling require a configured Fleet Social connection.'
+	);
+}
+
 /** @param {{baseUrl: string, token?: string, readToken?: string, accessClientId?: string, accessClientSecret?: string, fetchImpl?: typeof fetch}} options */
 export function buildFleetSocialMcp({
 	baseUrl,
@@ -103,13 +135,10 @@ export function buildFleetSocialMcp({
 		throw new Error('Configure both Cloudflare Access service-token values or neither.');
 	}
 
-	const server = new McpServer(
-		{ name: 'fleet-social', version: '0.1.0' },
-		{
-			instructions: token
-				? 'Use get_draft_approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social. Use get_approved_schedule_receipt to read schedule status for that same current approval revision.'
-				: 'Read Fleet Social draft summaries, deliveries, insights and connected accounts for the account that granted read access.'
-		}
+	const server = createFleetSocialServer(
+		token
+			? 'Use get_draft_approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social. Use get_approved_schedule_receipt to read schedule status for that same current approval revision.'
+			: 'Read Fleet Social draft summaries, deliveries, insights and connected accounts for the account that granted read access.'
 	);
 
 	/**
@@ -284,17 +313,20 @@ export function buildFleetSocialMcp({
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	try {
-		const server = buildFleetSocialMcp({
-			baseUrl: process.env.FLEET_SOCIAL_BASE_URL ?? '',
-			token: process.env.FLEET_SOCIAL_MCP_SCHEDULE_KEY,
-			readToken: process.env.FLEET_SOCIAL_MCP_READ_KEY,
-			accessClientId: process.env.FLEET_SOCIAL_ACCESS_CLIENT_ID,
-			accessClientSecret: process.env.FLEET_SOCIAL_ACCESS_CLIENT_SECRET
-		});
+		const server =
+			process.argv[2] === '--offline'
+				? buildFleetSocialOfflineMcp()
+				: buildFleetSocialMcp({
+						baseUrl: process.env.FLEET_SOCIAL_BASE_URL ?? '',
+						token: process.env.FLEET_SOCIAL_MCP_SCHEDULE_KEY,
+						readToken: process.env.FLEET_SOCIAL_MCP_READ_KEY,
+						accessClientId: process.env.FLEET_SOCIAL_ACCESS_CLIENT_ID,
+						accessClientSecret: process.env.FLEET_SOCIAL_ACCESS_CLIENT_SECRET
+					});
 		await server.connect(new StdioServerTransport());
 	} catch {
 		console.error(
-			'Provide the HTTPS Fleet Social origin and a scheduling key or read-only API key in the MCP environment.'
+			'Provide the HTTPS Fleet Social origin and a scheduling key or read-only API key, or pass --offline for local copy validation.'
 		);
 		process.exitCode = 1;
 	}

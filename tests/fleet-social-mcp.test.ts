@@ -1,7 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { expect, it, vi } from 'vitest';
-import { buildFleetSocialMcp } from '../scripts/fleet-social-mcp.mjs';
+import { buildFleetSocialMcp, buildFleetSocialOfflineMcp } from '../scripts/fleet-social-mcp.mjs';
 
 it('reads approval and forwards only the approved delivery through the MCP protocol', async () => {
 	const approval = {
@@ -58,6 +58,7 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 	try {
 		const list = await client.listTools();
 		expect(list.tools.map((tool) => tool.name)).toEqual([
+			'validate_fleet_social_copy',
 			'list_fleet_social_drafts',
 			'list_fleet_social_delivery_queue',
 			'get_fleet_social_delivery_insights',
@@ -152,6 +153,7 @@ it('continues to accept existing schedule-scoped API keys', async () => {
 	await client.connect(clientTransport);
 	try {
 		expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
+			'validate_fleet_social_copy',
 			'get_draft_approval',
 			'schedule_approved_draft',
 			'get_approved_schedule_receipt'
@@ -188,6 +190,42 @@ it('rejects a schedule receipt for a different approval revision', async () => {
 		expect(result.isError).toBe(true);
 		expect(JSON.stringify(result)).not.toContain('destination-a');
 		expect(JSON.stringify(result)).not.toContain('published');
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('checks platform copy limits locally and exposes no account tools in offline mode', async () => {
+	const server = buildFleetSocialOfflineMcp();
+	const client = new Client({ name: 'fleet-social-offline-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	try {
+		const tool = 'validate_fleet_social_copy';
+		const list = await client.listTools();
+		expect(list.tools.map((entry) => entry.name)).toEqual([tool]);
+		expect(list.tools[0].annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
+		const text = 'a'.repeat(301);
+		const result = await client.callTool({
+			name: tool,
+			arguments: { text, mastodonMaxCharacters: 300 }
+		});
+		expect(result.structuredContent).toMatchObject({
+			graphemes: 301,
+			bluesky: { ok: false, length: 301, max: 300 },
+			mastodon: { ok: false, length: 301, max: 300 },
+			linkedin: { ok: true, length: 301, max: 3000 },
+			threads: { ok: true, length: 301, max: 500 },
+			x: { ok: false, length: 301, max: 280 }
+		});
+		expect(JSON.stringify(result)).not.toContain(text);
+		const tooLong = await client.callTool({
+			name: tool,
+			arguments: { text: 'a'.repeat(20_001) }
+		});
+		expect(tooLong.isError).toBe(true);
 	} finally {
 		await client.close();
 		await server.close();

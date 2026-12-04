@@ -1,6 +1,9 @@
-import { utf8ByteLength } from '../bytes';
+const utf8Encoder = new TextEncoder();
 
-export function countGraphemes(text: string): number {
+/** @typedef {{ok: boolean, length: number, max: number, message?: string}} TextValidation */
+
+/** @param {string} text */
+export function countGraphemes(text) {
 	if (!text) return 0;
 	try {
 		const Seg = Intl.Segmenter;
@@ -14,13 +17,17 @@ export function countGraphemes(text: string): number {
 	return [...text].length;
 }
 
-export function mastodonWeightedLength(text: string, options: { urlLength?: number } = {}): number {
+/**
+ * @param {string} text
+ * @param {{urlLength?: number}} options
+ */
+export function mastodonWeightedLength(text, options = {}) {
 	const urlLength = options.urlLength ?? 23;
 	if (!text) return 0;
 	const re = /https?:\/\/[^\s]+/gi;
 	let weighted = 0;
 	let lastIndex = 0;
-	let match: RegExpExecArray | null;
+	let match;
 	while ((match = re.exec(text)) !== null) {
 		weighted += countGraphemes(text.slice(lastIndex, match.index));
 		weighted += urlLength;
@@ -30,19 +37,25 @@ export function mastodonWeightedLength(text: string, options: { urlLength?: numb
 	return weighted;
 }
 
-function tooLong(length: number, max: number, label: string) {
+/**
+ * @param {number} length
+ * @param {number} max
+ * @param {string} label
+ */
+function tooLong(length, max, label) {
 	return {
-		ok: false as const,
+		ok: false,
 		length,
 		max,
 		message: `${length} / ${max} characters (${label})`
 	};
 }
 
-export function validateBlueskyText(
-	text: string,
-	maxGraphemes = 300
-): { ok: boolean; length: number; max: number; message?: string } {
+/**
+ * @param {string} text
+ * @returns {TextValidation}
+ */
+export function validateBlueskyText(text, maxGraphemes = 300) {
 	const length = countGraphemes(text);
 	if (length > maxGraphemes) {
 		return {
@@ -52,7 +65,7 @@ export function validateBlueskyText(
 			message: `${length} graphemes — over by ${length - maxGraphemes} (max ${maxGraphemes})`
 		};
 	}
-	const bytes = utf8ByteLength(text);
+	const bytes = utf8Encoder.encode(text).length;
 	if (bytes > 3000) {
 		return {
 			ok: false,
@@ -64,10 +77,11 @@ export function validateBlueskyText(
 	return { ok: true, length, max: maxGraphemes };
 }
 
-export function validateMastodonText(
-	text: string,
-	maxChars = 500
-): { ok: boolean; length: number; max: number; message?: string } {
+/**
+ * @param {string} text
+ * @returns {TextValidation}
+ */
+export function validateMastodonText(text, maxChars = 500) {
 	const length = mastodonWeightedLength(text);
 	if (length > maxChars) {
 		return {
@@ -84,29 +98,45 @@ export const LINKEDIN_MAX_CHARS = 3000;
 export const THREADS_MAX_CHARS = 500;
 export const X_MAX_CHARS = 280;
 
-export function validateLinkedinText(
-	text: string,
-	maxChars = LINKEDIN_MAX_CHARS
-): { ok: boolean; length: number; max: number; message?: string } {
+/**
+ * @param {string} text
+ * @returns {TextValidation}
+ */
+export function validateLinkedinText(text, maxChars = LINKEDIN_MAX_CHARS) {
 	const length = countGraphemes(text);
 	if (length > maxChars) return tooLong(length, maxChars, 'LinkedIn max 3000');
 	return { ok: true, length, max: maxChars };
 }
 
-export function validateThreadsText(
-	text: string,
-	maxChars = THREADS_MAX_CHARS
-): { ok: boolean; length: number; max: number; message?: string } {
+/**
+ * @param {string} text
+ * @returns {TextValidation}
+ */
+export function validateThreadsText(text, maxChars = THREADS_MAX_CHARS) {
 	const length = countGraphemes(text);
 	if (length > maxChars) return tooLong(length, maxChars, 'Threads max 500');
 	return { ok: true, length, max: maxChars };
 }
 
-export function validateXText(
-	text: string,
-	maxChars = X_MAX_CHARS
-): { ok: boolean; length: number; max: number; message?: string } {
+/**
+ * @param {string} text
+ * @returns {TextValidation}
+ */
+export function validateXText(text, maxChars = X_MAX_CHARS) {
 	const length = countGraphemes(text);
 	if (length > maxChars) return tooLong(length, maxChars, 'X max 280');
 	return { ok: true, length, max: maxChars };
+}
+
+/** @param {string} text */
+export function validateCopyAcrossPlatforms(text, mastodonMaxCharacters = 500) {
+	return {
+		graphemes: countGraphemes(text),
+		mastodonLength: mastodonWeightedLength(text),
+		bluesky: validateBlueskyText(text),
+		mastodon: validateMastodonText(text, mastodonMaxCharacters),
+		linkedin: validateLinkedinText(text),
+		threads: validateThreadsText(text),
+		x: validateXText(text)
+	};
 }
