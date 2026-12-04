@@ -1,6 +1,8 @@
 export const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 
 export const MAX_IMAGE_BYTES = 16_000_000;
+// LinkedIn flattens a thread before publishing, so the limit is per post.
+export const LINKEDIN_MAX_IMAGES = 4;
 // Video posts: single mp4 per post. 95MB keeps uploads under the
 // Worker request body limit.
 export const MAX_VIDEO_BYTES = 95_000_000;

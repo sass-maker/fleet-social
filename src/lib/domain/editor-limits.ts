@@ -1,15 +1,5 @@
-/**
- * Character limits per platform, in one place. Mastodon's real limit is the
- * instance's own (`metaJson.maxCharacters`), so this is its fallback.
- */
-export const PLATFORM_LIMITS = {
-	bluesky: 300,
-	mastodon: 500,
-	linkedin: 3000,
-	threads: 500,
-	youtube: 5000,
-	x: 280
-} as const;
+import { PLATFORM_LIMITS } from './validation/text.js';
+export { PLATFORM_LIMITS };
 
 export type LimitedPlatform = keyof typeof PLATFORM_LIMITS;
 

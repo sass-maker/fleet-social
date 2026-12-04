@@ -1,9 +1,4 @@
-export interface PollConfig {
-	options: string[];
-	expiresIn: number;
-	multiple?: boolean;
-	hideTotals?: boolean;
-}
+/** @typedef {{ options: string[], expiresIn: number, multiple?: boolean, hideTotals?: boolean }} PollConfig */
 
 export const POLL_MIN_OPTIONS = 2;
 export const POLL_MAX_OPTIONS = 4;
@@ -11,12 +6,14 @@ export const POLL_MAX_OPTION_CHARS = 50;
 export const POLL_MIN_EXPIRY = 300;
 export const POLL_MAX_EXPIRY = 604800;
 
-/** Strict validation for user input. Options are trimmed before checking. */
-export function validatePollConfig(
-	input: unknown
-): { ok: true; config: PollConfig } | { ok: false; error: string } {
+/**
+ * Strict validation for user input. Options are trimmed before checking.
+ * @param {unknown} input
+ * @returns {{ ok: true, config: PollConfig } | { ok: false, error: string }}
+ */
+export function validatePollConfig(input) {
 	if (!input || typeof input !== 'object') return { ok: false, error: 'Invalid poll' };
-	const r = input as Record<string, unknown>;
+	const r = /** @type {Record<string, unknown>} */ (input);
 	if (!Array.isArray(r.options)) return { ok: false, error: 'Poll needs options' };
 	const options = r.options.map((o) => (typeof o === 'string' ? o.trim() : '')).filter((o) => o);
 	if (options.length < POLL_MIN_OPTIONS)
@@ -44,8 +41,12 @@ export function validatePollConfig(
 	};
 }
 
-/** Lenient parse for stored configs: invalid stored data becomes null. */
-export function parsePollConfig(input: unknown): PollConfig | null {
+/**
+ * Lenient parse for stored configs: invalid stored data becomes null.
+ * @param {unknown} input
+ * @returns {PollConfig | null}
+ */
+export function parsePollConfig(input) {
 	const v = validatePollConfig(input);
 	return v.ok ? v.config : null;
 }

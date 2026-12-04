@@ -60,6 +60,7 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		expect(list.tools.map((tool) => tool.name)).toEqual([
 			'validate_fleet_social_copy',
 			'preflight_fleet_social_media',
+			'preflight_fleet_social_draft',
 			'list_fleet_social_drafts',
 			'list_fleet_social_delivery_queue',
 			'get_fleet_social_delivery_insights',
@@ -156,6 +157,7 @@ it('continues to accept existing schedule-scoped API keys', async () => {
 		expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
 			'validate_fleet_social_copy',
 			'preflight_fleet_social_media',
+			'preflight_fleet_social_draft',
 			'get_draft_approval',
 			'schedule_approved_draft',
 			'get_approved_schedule_receipt'
@@ -207,7 +209,11 @@ it('checks platform copy limits locally and exposes no account tools in offline 
 	try {
 		const tool = 'validate_fleet_social_copy';
 		const list = await client.listTools();
-		expect(list.tools.map((entry) => entry.name)).toEqual([tool, 'preflight_fleet_social_media']);
+		expect(list.tools.map((entry) => entry.name)).toEqual([
+			tool,
+			'preflight_fleet_social_media',
+			'preflight_fleet_social_draft'
+		]);
 		expect(list.tools[0].annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
 		const text = 'a'.repeat(301);
 		const result = await client.callTool({
@@ -228,6 +234,86 @@ it('checks platform copy limits locally and exposes no account tools in offline 
 			arguments: { text: 'a'.repeat(20_001) }
 		});
 		expect(tooLong.isError).toBe(true);
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('checks whole drafts by destination, with the composer’s thread and attachment rules', async () => {
+	const server = buildFleetSocialOfflineMcp();
+	const client = new Client({ name: 'fleet-social-draft-preflight-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	try {
+		const name = 'preflight_fleet_social_draft';
+		const tool = (await client.listTools()).tools.find((tool) => tool.name === name);
+		expect(tool?.annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
+		const firstPost = 'a'.repeat(280);
+		const result = await client.callTool({
+			name,
+			arguments: {
+				body: firstPost + '\r\n---\r\n' + 'b'.repeat(21),
+				platforms: ['x', 'linkedin', 'threads', 'mastodon', 'youtube'],
+				overrides: {
+					x: null,
+					threads: Array.from({ length: 6 }, (_, i) => `https://example.test/${i}`).join(' '),
+					mastodon: ''
+				},
+				mastodonPoll: { options: ['One'], expiresIn: 300 },
+				youtubeTitle: 'A title',
+				media: [
+					{ mime: 'video/mp4', segmentIndex: 0 },
+					{ mime: 'image/png', segmentIndex: 1 }
+				]
+			}
+		});
+		expect(result.isError).toBeFalsy();
+		expect(result.structuredContent).toMatchObject({
+			ok: false,
+			checks: [
+				{ platform: 'x', ok: true, lengths: [280, 21], max: 280, issues: [] },
+				{
+					platform: 'linkedin',
+					ok: false,
+					lengths: [303],
+					issues: ['LinkedIn video posts cannot include images']
+				},
+				{
+					platform: 'threads',
+					ok: false,
+					issues: ['Threads allows max 5 links per post (6 found)']
+				},
+				{
+					platform: 'mastodon',
+					ok: false,
+					lengths: [0],
+					issues: ['Poll needs at least 2 options']
+				},
+				{
+					platform: 'youtube',
+					ok: false,
+					lengths: [303],
+					issues: ['YouTube needs exactly one MP4 video']
+				}
+			]
+		});
+		expect(JSON.stringify(result)).not.toContain(firstPost);
+		expect(JSON.stringify(result)).not.toContain('https://example.test');
+		const valid = await client.callTool({
+			name,
+			arguments: {
+				body: 'Short description',
+				platforms: ['youtube'],
+				youtubeTitle: 'A title',
+				media: [{ mime: 'video/mp4' }]
+			}
+		});
+		expect(valid.structuredContent).toMatchObject({
+			ok: true,
+			checks: [{ platform: 'youtube', ok: true, issues: [] }]
+		});
 	} finally {
 		await client.close();
 		await server.close();

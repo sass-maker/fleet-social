@@ -1,5 +1,6 @@
 export {
 	ALLOWED_IMAGE_MIMES,
+	LINKEDIN_MAX_IMAGES,
 	MAX_IMAGE_BYTES,
 	MAX_VIDEO_BYTES,
 	detectImageMime,
@@ -14,9 +15,6 @@ export type {
 
 export const BLUESKY_MAX_IMAGE_BYTES = 1_000_000;
 export const LINKEDIN_MAX_IMAGE_BYTES = 8_000_000;
-// LinkedIn combines a flattened thread into one post, so this is a per-post
-// cap. The provider imports this, so the two cannot drift.
-export const LINKEDIN_MAX_IMAGES = 4;
 export const X_MAX_IMAGE_BYTES = 5_000_000;
 export const X_MAX_GIF_BYTES = 15_000_000;
 export const MAX_IMAGES_PER_SEGMENT = 4;
