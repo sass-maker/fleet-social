@@ -25,11 +25,16 @@
 	} from '$lib/domain/editor-limits';
 	import { humanizeError } from '$lib/domain/human-error';
 	import { fleetProjects } from '$lib/domain/fleet-projects';
+	import {
+		checkLinkedInMedia,
+		checkYouTubeDraft,
+		countThreadsLinks,
+		THREADS_MAX_LINKS
+	} from '$lib/domain/composer-preflight';
 	import { dialogFocus } from '$lib/components/dialog-focus';
 	import { platformColorClass } from '$lib/components/platform-color';
 	import {
 		BLUESKY_MAX_IMAGE_BYTES,
-		LINKEDIN_MAX_IMAGES,
 		LINKEDIN_MAX_IMAGE_BYTES,
 		X_MAX_GIF_BYTES,
 		X_MAX_IMAGE_BYTES,
@@ -530,39 +535,27 @@
 		}
 		return over;
 	});
-	const threadsLinkCount = $derived.by(() => {
-		const text = effectivePlatformBody(baseBody, overrides, 'threads');
-		const found = text.match(/https?:\/\/[^\s]+/gi) ?? [];
-		const urls = new Set(
-			found.map((u) => u.replace(/[.,);:!?]+$/, '').toLowerCase()).filter(Boolean)
-		);
-		return urls.size;
-	});
-	const threadsLinksOver = $derived(threadsLinkCount > 5 && selectedPlatforms.has('threads'));
+	const threadsLinkCount = $derived(
+		countThreadsLinks(effectivePlatformBody(baseBody, overrides, 'threads'))
+	);
+	const threadsLinksOver = $derived(
+		threadsLinkCount > THREADS_MAX_LINKS && selectedPlatforms.has('threads')
+	);
 	// LinkedIn flattens the whole thread into one post, so its media rules
 	// apply to the combined attachments rather than per segment.
-	const linkedinMediaProblem = $derived.by(() => {
-		if (!selectedPlatforms.has('linkedin')) return null;
-		if (media.length > LINKEDIN_MAX_IMAGES) {
-			return `LinkedIn combines the thread into one post — max ${LINKEDIN_MAX_IMAGES} images (${media.length} attached)`;
-		}
-		const videos = media.filter((m) => (m.mime || '').toLowerCase().startsWith('video/'));
-		const images = media.filter((m) => !(m.mime || '').toLowerCase().startsWith('video/'));
-		if (videos.length > 1) return 'LinkedIn allows one video per post';
-		if (videos.length > 0 && images.length > 0) return 'LinkedIn video posts cannot include images';
-		return null;
-	});
+	const linkedinMediaProblem = $derived(
+		selectedPlatforms.has('linkedin') ? checkLinkedInMedia(media) : null
+	);
 	const linkedinMediaOver = $derived(linkedinMediaProblem !== null);
-	const youtubeProblem = $derived.by(() => {
-		if (!selectedPlatforms.has('youtube')) return null;
-		if (!youtubeTitle.trim() || youtubeTitle.trim().length > 100)
-			return 'YouTube needs a title of 1–100 characters';
-		if (effectivePlatformBody(baseBody, overrides, 'youtube').length > 5000)
-			return 'YouTube description is too long (max 5,000 characters)';
-		if (media.length !== 1 || media[0]?.mime !== 'video/mp4' || (media[0]?.segmentIndex ?? 0) !== 0)
-			return 'YouTube needs exactly one MP4 video';
-		return null;
-	});
+	const youtubeProblem = $derived(
+		selectedPlatforms.has('youtube')
+			? checkYouTubeDraft(
+					youtubeTitle,
+					effectivePlatformBody(baseBody, overrides, 'youtube'),
+					media
+				)
+			: null
+	);
 	const overSelectedLimit = $derived(
 		isOverSelectedPlatformLimit({
 			selectedPlatforms,
@@ -1178,7 +1171,10 @@
 			return;
 		}
 		if (threadsLinksOver && connectionIds.some((id) => platformOf(id) === 'threads')) {
-			showToast(`Threads allows max 5 links per post (${threadsLinkCount} found)`, 'warn');
+			showToast(
+				`Threads allows max ${THREADS_MAX_LINKS} links per post (${threadsLinkCount} found)`,
+				'warn'
+			);
 			return;
 		}
 		if (linkedinMediaOver && connectionIds.some((id) => platformOf(id) === 'linkedin')) {
@@ -1530,7 +1526,10 @@
 		// Mirror the publish guards: scheduling a post that cannot publish just
 		// parks a guaranteed failure in the queue.
 		if (threadsLinksOver) {
-			showToast(`Threads allows max 5 links per post (${threadsLinkCount} found)`, 'warn');
+			showToast(
+				`Threads allows max ${THREADS_MAX_LINKS} links per post (${threadsLinkCount} found)`,
+				'warn'
+			);
 			return;
 		}
 		if (linkedinMediaOver) {

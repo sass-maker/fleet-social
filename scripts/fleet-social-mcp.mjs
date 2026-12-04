@@ -3,6 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { registerFleetSocialWorkspaceReads } from './fleet-social-mcp-reads.mjs';
+import { preflightComposerDraft } from '../src/lib/domain/composer-preflight.js';
 import { validateCopyAcrossPlatforms } from '../src/lib/domain/validation/text.js';
 import {
 	MAX_IMAGE_BYTES,
@@ -24,6 +25,8 @@ const mediaFile = z
 		message: 'The file header cannot be longer than the file.',
 		path: ['headerHex']
 	});
+const composerPlatform = z.enum(['bluesky', 'mastodon', 'linkedin', 'threads', 'youtube', 'x']);
+const draftBody = z.string().max(20_000);
 
 const entityId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
 const approvedDestinationIds = z
@@ -140,12 +143,56 @@ function createFleetSocialServer(instructions) {
 			return { ...message(JSON.stringify(result)), structuredContent: result };
 		}
 	);
+	server.registerTool(
+		'preflight_fleet_social_draft',
+		{
+			title: 'Check a Fleet Social draft by destination',
+			description:
+				'Check a whole draft against Fleet Social’s Bluesky, Mastodon, LinkedIn, Threads, YouTube and X composer rules. Separate thread posts with a line containing ---. Supply selected platforms, optional platform copy, Mastodon instance limit and poll, YouTube title, and attachment MIME and zero-based segment indices. Returns counts and issues locally without saving, uploading, approving or scheduling.',
+			inputSchema: {
+				body: draftBody,
+				platforms: z
+					.array(composerPlatform)
+					.min(1)
+					.max(composerPlatform.options.length)
+					.refine(
+						(platforms) => new Set(platforms).size === platforms.length,
+						'Pass each platform once'
+					),
+				overrides: z.partialRecord(composerPlatform, draftBody.nullable()).optional(),
+				media: z
+					.array(
+						z.strictObject({
+							mime: z.string().min(1).max(128),
+							segmentIndex: z.number().int().nonnegative().optional()
+						})
+					)
+					.max(32)
+					.optional(),
+				youtubeTitle: z.string().max(500).optional(),
+				mastodonMaxCharacters: z.number().int().min(1).max(20_000).optional(),
+				mastodonPoll: z
+					.strictObject({
+						options: z.array(z.string().max(500)).max(20),
+						expiresIn: z.number(),
+						multiple: z.boolean().optional(),
+						hideTotals: z.boolean().optional()
+					})
+					.optional()
+			},
+			annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
+		},
+		(input) => {
+			const result = preflightComposerDraft(input);
+			return { ...message(JSON.stringify(result)), structuredContent: result };
+		}
+	);
 	return server;
 }
 
 export function buildFleetSocialOfflineMcp() {
 	return createFleetSocialServer(
-		'Check post copy and media locally. Workspace reads and scheduling require a configured Fleet Social connection.'
+		'Check post copy, attachments and complete drafts locally. Workspace reads and scheduling require a configured Fleet Social connection.'
 	);
 }
 
@@ -374,7 +421,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		await server.connect(new StdioServerTransport());
 	} catch {
 		console.error(
-			'Provide the HTTPS Fleet Social origin and a scheduling key or read-only API key, or pass --offline for local copy validation.'
+			'Provide the HTTPS Fleet Social origin and a scheduling key or read-only API key, or pass --offline for local draft checks.'
 		);
 		process.exitCode = 1;
 	}
