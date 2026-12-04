@@ -1,13 +1,5 @@
 import type { RequestHandler } from './$types';
-import {
-	countGraphemes,
-	mastodonWeightedLength,
-	validateBlueskyText,
-	validateLinkedinText,
-	validateMastodonText,
-	validateThreadsText,
-	validateXText
-} from '$lib/domain/validation/text';
+import { validateCopyAcrossPlatforms } from '$lib/domain/validation/text';
 import { fail, handleError, ok } from '$lib/server/http';
 import { getProvider, isPlatformId, type PlatformId } from '$lib/server/providers';
 import { requireScope, requireUser } from '$lib/server/require';
@@ -28,25 +20,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 		}
 		const platform = body.platform as PlatformId | undefined;
 		const maxCharacters = body.maxCharacters as number | undefined;
-		const bluesky = validateBlueskyText(text);
-		const mastodon = validateMastodonText(text, maxCharacters ?? 500);
-		const linkedin = validateLinkedinText(text);
-		const threads = validateThreadsText(text);
-		const x = validateXText(text);
+		const copyValidation = validateCopyAcrossPlatforms(text, maxCharacters ?? 500);
 		let issues: { message: string; code?: string }[] = [];
 		if (platform && isPlatformId(platform)) {
 			issues = getProvider(platform).validate({ text }, { maxCharacters: maxCharacters ?? 500 });
 		}
-		return ok({
-			graphemes: countGraphemes(text),
-			mastodonLength: mastodonWeightedLength(text),
-			bluesky,
-			mastodon,
-			linkedin,
-			threads,
-			x,
-			issues
-		});
+		return ok({ ...copyValidation, issues });
 	} catch (err) {
 		return handleError(err);
 	}
