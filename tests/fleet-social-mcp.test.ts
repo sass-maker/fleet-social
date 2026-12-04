@@ -59,6 +59,7 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		const list = await client.listTools();
 		expect(list.tools.map((tool) => tool.name)).toEqual([
 			'validate_fleet_social_copy',
+			'preflight_fleet_social_media',
 			'list_fleet_social_drafts',
 			'list_fleet_social_delivery_queue',
 			'get_fleet_social_delivery_insights',
@@ -154,6 +155,7 @@ it('continues to accept existing schedule-scoped API keys', async () => {
 	try {
 		expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
 			'validate_fleet_social_copy',
+			'preflight_fleet_social_media',
 			'get_draft_approval',
 			'schedule_approved_draft',
 			'get_approved_schedule_receipt'
@@ -205,7 +207,7 @@ it('checks platform copy limits locally and exposes no account tools in offline 
 	try {
 		const tool = 'validate_fleet_social_copy';
 		const list = await client.listTools();
-		expect(list.tools.map((entry) => entry.name)).toEqual([tool]);
+		expect(list.tools.map((entry) => entry.name)).toEqual([tool, 'preflight_fleet_social_media']);
 		expect(list.tools[0].annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
 		const text = 'a'.repeat(301);
 		const result = await client.callTool({
@@ -226,6 +228,70 @@ it('checks platform copy limits locally and exposes no account tools in offline 
 			arguments: { text: 'a'.repeat(20_001) }
 		});
 		expect(tooLong.isError).toBe(true);
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('preflights media format and byte size through the offline MCP connection', async () => {
+	const server = buildFleetSocialOfflineMcp();
+	const client = new Client({ name: 'fleet-social-media-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	const tool = 'preflight_fleet_social_media';
+	try {
+		const media = (await client.listTools()).tools.find(({ name }) => name === tool);
+		expect(media?.annotations).toMatchObject({
+			readOnlyHint: true,
+			idempotentHint: true,
+			openWorldHint: false
+		});
+		const pngHeader = '89504e470d0a1a0a';
+		const result = await client.callTool({
+			name: tool,
+			arguments: {
+				files: [
+					{ mime: 'image/jpeg', sizeBytes: 100, headerHex: pngHeader },
+					{ mime: 'video/mp4', sizeBytes: 95_000_000, headerHex: '000000186674797069736f6d' },
+					{ mime: 'image/webp', sizeBytes: 16_000_001 },
+					{ mime: 'video/mp4', sizeBytes: 100, headerHex: pngHeader },
+					{ mime: 'image/gif', sizeBytes: 100 }
+				]
+			}
+		});
+		expect(result.structuredContent).toEqual({
+			ok: false,
+			checks: [
+				{ ok: true, basis: 'file-signature', maxBytes: 16_000_000, mime: 'image/png' },
+				{ ok: true, basis: 'file-signature', maxBytes: 95_000_000, mime: 'video/mp4' },
+				{
+					ok: false,
+					basis: 'declared-type',
+					maxBytes: 16_000_000,
+					message: 'File too large (max 16MB)'
+				},
+				{
+					ok: false,
+					basis: 'file-signature',
+					maxBytes: 95_000_000,
+					message: 'File does not look like an MP4 video'
+				},
+				{ ok: true, basis: 'declared-type', maxBytes: 16_000_000, mime: 'image/gif' }
+			]
+		});
+		expect(JSON.stringify(result)).not.toContain(pngHeader);
+		const inconsistent = await client.callTool({
+			name: tool,
+			arguments: { files: [{ mime: 'image/png', sizeBytes: 1, headerHex: pngHeader }] }
+		});
+		expect(inconsistent.isError).toBe(true);
+		const invalidPathInput = await client.callTool({
+			name: tool,
+			arguments: { files: [{ mime: 'image/png', sizeBytes: 100, filePath: '/tmp/sample.png' }] }
+		});
+		expect(invalidPathInput.isError).toBe(true);
 	} finally {
 		await client.close();
 		await server.close();

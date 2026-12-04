@@ -4,6 +4,26 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { registerFleetSocialWorkspaceReads } from './fleet-social-mcp-reads.mjs';
 import { validateCopyAcrossPlatforms } from '../src/lib/domain/validation/text.js';
+import {
+	MAX_IMAGE_BYTES,
+	MAX_VIDEO_BYTES,
+	validateImageUpload,
+	validateVideoUpload
+} from '../src/lib/domain/media-validation.js';
+
+const mediaFile = z
+	.strictObject({
+		mime: z.string().trim().max(128),
+		sizeBytes: z.number().int().nonnegative(),
+		headerHex: z
+			.string()
+			.regex(/^(?:[\da-f]{2}){1,12}$/i)
+			.optional()
+	})
+	.refine(({ sizeBytes, headerHex }) => !headerHex || headerHex.length / 2 <= sizeBytes, {
+		message: 'The file header cannot be longer than the file.',
+		path: ['headerHex']
+	});
 
 const entityId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
 const approvedDestinationIds = z
@@ -92,12 +112,40 @@ function createFleetSocialServer(instructions) {
 			return { ...message(JSON.stringify(result)), structuredContent: result };
 		}
 	);
+	server.registerTool(
+		'preflight_fleet_social_media',
+		{
+			title: 'Check Fleet Social media before upload',
+			description:
+				'Check each attachment against Fleet Social’s image and MP4 upload format and size rules. Supply the byte size, MIME type, and optionally up to 12 leading bytes as hex for signature checks. Preflight uses the supplied fields locally. Fleet Social checks instance settings and destination publishing requirements.',
+			inputSchema: { files: z.array(mediaFile).min(1).max(32) },
+			annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
+		},
+		({ files }) => {
+			const checks = files.map(({ mime, sizeBytes, headerHex }) => {
+				const isVideo = mime.toLowerCase().startsWith('video/');
+				const validate = isVideo ? validateVideoUpload : validateImageUpload;
+				const result = validate({
+					mime,
+					size: sizeBytes,
+					bytes: headerHex === undefined ? undefined : Buffer.from(headerHex, 'hex')
+				});
+				return {
+					basis: headerHex === undefined ? 'declared-type' : 'file-signature',
+					maxBytes: isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES,
+					...result
+				};
+			});
+			const result = { ok: checks.every(({ ok }) => ok), checks };
+			return { ...message(JSON.stringify(result)), structuredContent: result };
+		}
+	);
 	return server;
 }
 
 export function buildFleetSocialOfflineMcp() {
 	return createFleetSocialServer(
-		'Check supplied post copy locally. Workspace reads and scheduling require a configured Fleet Social connection.'
+		'Check post copy and media locally. Workspace reads and scheduling require a configured Fleet Social connection.'
 	);
 }
 
