@@ -115,7 +115,13 @@ export function registerFleetSocialWorkspaceReads(server, read) {
 		({ draftId, platform }) => {
 			const query = new URLSearchParams({ draftId });
 			if (platform) query.set('platform', platform);
-			return read('/api/mcp/draft?' + query, draftDetail);
+			return read(
+				'/api/mcp/draft?' + query,
+				draftDetail.refine(
+					({ draft, variant }) =>
+						draft.id === draftId && (!variant || variant.platform === platform)
+				)
+			);
 		}
 	);
 

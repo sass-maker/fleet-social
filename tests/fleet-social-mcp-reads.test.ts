@@ -346,3 +346,49 @@ it('sanitizes transport, scope, service and schema failures in workspace reads',
 		await server.close();
 	}
 });
+
+it('rejects a well-formed exact draft response for a different requested draft or platform', async () => {
+	const variant = {
+		platform: 'x',
+		body: 'unrequested-copy',
+		threadSegments: [],
+		contentWarning: null
+	};
+	const draft = {
+		id: 'owner-draft',
+		title: null,
+		projectId: null,
+		baseBody: 'unrequested-copy',
+		status: 'draft',
+		updatedAt: '2026-12-05T00:00:00.000Z'
+	};
+	const fetchImpl = vi
+		.fn<typeof fetch>()
+		.mockResolvedValueOnce(Response.json({ draft, variantPlatforms: ['x'], variant }))
+		.mockResolvedValueOnce(
+			Response.json({
+				draft: { ...draft, id: 'different-draft' },
+				variantPlatforms: [],
+				variant: null
+			})
+		);
+	const server = buildFleetSocialMcp({ baseUrl: endpoint, readToken, fetchImpl });
+	const client = new Client({ name: 'fleet-social-exact-draft-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	try {
+		await server.connect(serverTransport);
+		await client.connect(clientTransport);
+		for (const arguments_ of [{ draftId: draft.id, platform: 'mastodon' }, { draftId: draft.id }]) {
+			const response = await client.callTool({
+				name: 'get_fleet_social_draft',
+				arguments: arguments_
+			});
+			expect(response.isError).toBe(true);
+			expect(response.structuredContent).toBeUndefined();
+			expect(JSON.stringify(response)).not.toContain('unrequested-copy');
+		}
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
