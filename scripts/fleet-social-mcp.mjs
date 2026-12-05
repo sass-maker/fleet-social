@@ -25,7 +25,15 @@ const mediaFile = z
 		message: 'The file header cannot be longer than the file.',
 		path: ['headerHex']
 	});
-const composerPlatform = z.enum(['bluesky', 'mastodon', 'linkedin', 'threads', 'youtube', 'x']);
+const composerPlatform = z.enum([
+	'bluesky',
+	'mastodon',
+	'linkedin',
+	'threads',
+	'youtube',
+	'x',
+	'instagram'
+]);
 const draftBody = z.string().max(20_000);
 
 const entityId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
@@ -148,7 +156,7 @@ function createFleetSocialServer(instructions) {
 		{
 			title: 'Check a Fleet Social draft by destination',
 			description:
-				'Check a whole draft against Fleet Social’s Bluesky, Mastodon, LinkedIn, Threads, YouTube and X composer rules. Separate thread posts with a line containing ---. Supply selected platforms, optional platform copy, Mastodon instance limit and poll, YouTube title, and attachment MIME and zero-based segment indices. Returns counts and issues locally without saving, uploading, approving or scheduling.',
+				'Check a whole draft against Fleet Social’s Bluesky, Mastodon, LinkedIn, Threads, YouTube, X and Instagram Reels composer rules. Separate thread posts with a line containing ---. Supply selected platforms, optional platform copy, Mastodon instance limit and poll, YouTube title, and attachment MIME and zero-based segment indices. For an Instagram Reel include the MP4 sizeBytes. Returns counts and issues locally without saving, uploading, approving or scheduling.',
 			inputSchema: {
 				body: draftBody,
 				platforms: z
@@ -164,7 +172,8 @@ function createFleetSocialServer(instructions) {
 					.array(
 						z.strictObject({
 							mime: z.string().min(1).max(128),
-							segmentIndex: z.number().int().nonnegative().optional()
+							segmentIndex: z.number().int().nonnegative().optional(),
+							sizeBytes: z.number().int().nonnegative().optional()
 						})
 					)
 					.max(32)
