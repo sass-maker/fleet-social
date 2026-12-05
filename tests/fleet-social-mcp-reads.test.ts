@@ -1,5 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { eq } from 'drizzle-orm';
 import { expect, it, vi } from 'vitest';
 import { connections, draftVariants, drafts, publishTargets, users } from '$lib/server/db/schema';
 import { createTestDb, TEST_ENV } from '$lib/server/db/test';
@@ -156,6 +157,10 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 			name: 'list_fleet_social_drafts',
 			arguments: { limit: 1 }
 		});
+		const [saved] = await db
+			.select({ updatedAt: drafts.updatedAt })
+			.from(drafts)
+			.where(eq(drafts.id, 'owner-draft'));
 		const baseCopy = await client.callTool({
 			name: 'get_fleet_social_draft',
 			arguments: { draftId: 'owner-draft' }
@@ -167,7 +172,7 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 				projectId: null,
 				baseBody: 'private-mcp-copy',
 				status: 'scheduled',
-				updatedAt: now.toISOString()
+				updatedAt: saved.updatedAt.toISOString()
 			},
 			variantPlatforms: ['x', 'mastodon'],
 			variant: null
