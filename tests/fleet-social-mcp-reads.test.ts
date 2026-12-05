@@ -165,7 +165,7 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 			name: 'get_fleet_social_draft',
 			arguments: { draftId: 'owner-draft' }
 		});
-		expect(baseCopy.structuredContent).toEqual({
+		const expectedBase = {
 			draft: {
 				id: 'owner-draft',
 				title: 'owner draft title',
@@ -176,13 +176,14 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 			},
 			variantPlatforms: ['x', 'mastodon'],
 			variant: null
-		});
+		};
+		expect(baseCopy.structuredContent).toEqual(expectedBase);
 		const mastodon = await client.callTool({
 			name: 'get_fleet_social_draft',
 			arguments: { draftId: 'owner-draft', platform: 'mastodon' }
 		});
 		expect(mastodon.structuredContent).toEqual({
-			...baseCopy.structuredContent,
+			...expectedBase,
 			variant: {
 				platform: 'mastodon',
 				body: 'owner-variant-copy',
@@ -195,9 +196,13 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 				name: 'get_fleet_social_draft',
 				arguments: { draftId: 'owner-draft', platform }
 			});
-			expect(result.structuredContent?.variant).toEqual(
-				platform === 'x' ? { platform, body: null, threadSegments: [], contentWarning: null } : null
-			);
+			expect(result.structuredContent).toEqual({
+				...expectedBase,
+				variant:
+					platform === 'x'
+						? { platform, body: null, threadSegments: [], contentWarning: null }
+						: null
+			});
 		}
 		const denied = [];
 		for (const draftId of ['other-draft', 'unknown-draft']) {
