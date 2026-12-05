@@ -1,7 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { expect, it, vi } from 'vitest';
-import { connections, drafts, publishTargets, users } from '$lib/server/db/schema';
+import { connections, draftVariants, drafts, publishTargets, users } from '$lib/server/db/schema';
 import { createTestDb, TEST_ENV } from '$lib/server/db/test';
 import { buildFleetSocialMcp } from '../scripts/fleet-social-mcp.mjs';
 import { GET } from '../src/routes/api/mcp/[view]/+server';
@@ -18,7 +18,7 @@ it('rejects other grants before querying the workspace', async () => {
 		totpEnabled: true,
 		mfaVerified: true
 	};
-	const url = new URL('/api/mcp/drafts', endpoint);
+	const url = new URL('/api/mcp/draft?draftId=owner-draft', endpoint);
 	const grants = [
 		{ authMethod: 'bearer', apiKeyScopes: ['read', 'write'] },
 		{ authMethod: 'bearer', apiKeyScopes: ['write'] },
@@ -31,14 +31,14 @@ it('rejects other grants before querying the workspace', async () => {
 	for (const grant of grants) {
 		const response = (await GET({
 			locals: { user, ...grant },
-			params: { view: 'drafts' },
+			params: { view: 'draft' },
 			url
 		} as never)) as Response;
 		expect(response.status).toBe(403);
 	}
 	const anonymous = (await GET({
 		locals: { user: null },
-		params: { view: 'drafts' },
+		params: { view: 'draft' },
 		url
 	} as never)) as Response;
 	expect(anonymous.status).toBe(401);
@@ -110,6 +110,19 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 				createdAt: now,
 				updatedAt: now
 			});
+			await db.insert(draftVariants).values({
+				id: id + '-variant',
+				draftId: id + '-draft',
+				platform: 'mastodon',
+				body: id + '-variant-copy',
+				optionsJson: JSON.stringify({
+					threadSegments: [id + '-thread', ''],
+					spoilerText: 'draft warning',
+					notForRead: 'private-mcp-unrelated-settings'
+				}),
+				createdAt: now,
+				updatedAt: now
+			});
 			await db.insert(publishTargets).values({
 				id: id + '-delivery',
 				draftId: id + '-draft',
@@ -122,10 +135,19 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 			});
 		}
 
+		await db.insert(draftVariants).values({
+			id: 'owner-x',
+			draftId: 'owner-draft',
+			platform: 'x',
+			body: null,
+			optionsJson: '{}',
+			createdAt: now,
+			updatedAt: now
+		});
 		await server.connect(serverTransport);
 		await client.connect(clientTransport);
 		const tools = (await client.listTools()).tools;
-		expect(tools.length).toBe(10);
+		expect(tools.length).toBe(11);
 		expect(
 			tools.filter((tool) => tool.annotations?.readOnlyHint === false).map((tool) => tool.name)
 		).toEqual(['schedule_approved_draft']);
@@ -134,6 +156,60 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 			name: 'list_fleet_social_drafts',
 			arguments: { limit: 1 }
 		});
+		const baseCopy = await client.callTool({
+			name: 'get_fleet_social_draft',
+			arguments: { draftId: 'owner-draft' }
+		});
+		expect(baseCopy.structuredContent).toEqual({
+			draft: {
+				id: 'owner-draft',
+				title: 'owner draft title',
+				projectId: null,
+				baseBody: 'private-mcp-copy',
+				status: 'scheduled',
+				updatedAt: now.toISOString()
+			},
+			variantPlatforms: ['x', 'mastodon'],
+			variant: null
+		});
+		const mastodon = await client.callTool({
+			name: 'get_fleet_social_draft',
+			arguments: { draftId: 'owner-draft', platform: 'mastodon' }
+		});
+		expect(mastodon.structuredContent).toEqual({
+			...baseCopy.structuredContent,
+			variant: {
+				platform: 'mastodon',
+				body: 'owner-variant-copy',
+				threadSegments: ['owner-thread', ''],
+				contentWarning: 'draft warning'
+			}
+		});
+		for (const platform of ['x', 'instagram']) {
+			const result = await client.callTool({
+				name: 'get_fleet_social_draft',
+				arguments: { draftId: 'owner-draft', platform }
+			});
+			expect(result.structuredContent?.variant).toEqual(
+				platform === 'x' ? { platform, body: null, threadSegments: [], contentWarning: null } : null
+			);
+		}
+		const denied = [];
+		for (const draftId of ['other-draft', 'unknown-draft']) {
+			const result = await client.callTool({
+				name: 'get_fleet_social_draft',
+				arguments: { draftId, platform: 'mastodon' }
+			});
+			expect(result.isError).toBe(true);
+			denied.push(result);
+		}
+		expect(denied[0]).toEqual(denied[1]);
+		expect(JSON.stringify(denied)).not.toMatch(/other-(draft|variant|thread)/);
+		const invalid = await client.callTool({
+			name: 'get_fleet_social_draft',
+			arguments: { draftId: '../owner-draft' }
+		});
+		expect(invalid.isError).toBe(true);
 		const queueResult = await client.callTool({
 			name: 'list_fleet_social_delivery_queue',
 			arguments: {}
@@ -196,6 +272,12 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 		});
 		expect(requested).toEqual([
 			'/api/mcp/drafts?limit=1',
+			'/api/mcp/draft?draftId=owner-draft',
+			'/api/mcp/draft?draftId=owner-draft&platform=mastodon',
+			'/api/mcp/draft?draftId=owner-draft&platform=x',
+			'/api/mcp/draft?draftId=owner-draft&platform=instagram',
+			'/api/mcp/draft?draftId=other-draft&platform=mastodon',
+			'/api/mcp/draft?draftId=unknown-draft&platform=mastodon',
 			'/api/mcp/queue?limit=10',
 			'/api/mcp/insights?days=90',
 			'/api/mcp/connections'
@@ -223,7 +305,7 @@ it('exposes no scheduling tools when configured only with a read key', async () 
 	await client.connect(clientTransport);
 	try {
 		const tools = (await client.listTools()).tools;
-		expect(tools).toHaveLength(7);
+		expect(tools).toHaveLength(8);
 		expect(tools.every((tool) => tool.annotations?.readOnlyHint === true)).toBe(true);
 	} finally {
 		await client.close();

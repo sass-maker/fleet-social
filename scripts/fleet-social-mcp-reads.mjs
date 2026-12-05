@@ -26,6 +26,25 @@ const drafts = z.object({
 		.max(25),
 	hasMore: z.boolean()
 });
+const draftDetail = z.object({
+	draft: z.object({
+		id,
+		title: text,
+		projectId: text,
+		baseBody: z.string(),
+		status: z.string(),
+		updatedAt: timestamp
+	}),
+	variantPlatforms: z.array(z.string()),
+	variant: z
+		.object({
+			platform: z.string(),
+			body: text,
+			threadSegments: z.array(z.string()).max(100).nullable(),
+			contentWarning: text
+		})
+		.nullable()
+});
 const queue = z.object({
 	targets: z
 		.array(
@@ -76,6 +95,28 @@ export function registerFleetSocialWorkspaceReads(server, read) {
 			annotations
 		},
 		({ limit }) => read('/api/mcp/drafts?limit=' + limit, drafts)
+	);
+
+	server.registerTool(
+		'get_fleet_social_draft',
+		{
+			title: 'Open exact Fleet Social draft copy',
+			description:
+				'Read one draft’s base copy and discover platforms with a saved variant. Request one platform to read its body override and thread copy. This does not expose a publication approval, attachment, or publish action.',
+			inputSchema: {
+				draftId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+				platform: z
+					.enum(['bluesky', 'instagram', 'linkedin', 'mastodon', 'threads', 'x', 'youtube'])
+					.optional()
+			},
+			outputSchema: draftDetail,
+			annotations
+		},
+		({ draftId, platform }) => {
+			const query = new URLSearchParams({ draftId });
+			if (platform) query.set('platform', platform);
+			return read('/api/mcp/draft?' + query, draftDetail);
+		}
 	);
 
 	server.registerTool(
