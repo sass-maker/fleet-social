@@ -1,4 +1,4 @@
-import { LINKEDIN_MAX_IMAGES } from './media-validation.js';
+import { LINKEDIN_MAX_IMAGES, MAX_VIDEO_BYTES } from './media-validation.js';
 import { validatePollConfig } from './poll.js';
 import { flattenThreadBody, splitThreadSegments } from './thread-text.js';
 import {
@@ -8,10 +8,11 @@ import {
 	validateBlueskyText
 } from './validation/text.js';
 
-/** @typedef {{ mime?: string | null, segmentIndex?: number | null }} Attachment */
-/** @typedef {keyof typeof PLATFORM_LIMITS} LimitedPlatform */
+/** @typedef {{ mime?: string | null, segmentIndex?: number | null, sizeBytes?: number }} Attachment */
+/** @typedef {keyof typeof PLATFORM_LIMITS | 'instagram'} LimitedPlatform */
 
 export const THREADS_MAX_LINKS = 5;
+const INSTAGRAM_CAPTION_MAX = 2_200;
 
 /** @param {string} body */
 export function countThreadsLinks(body) {
@@ -45,6 +46,38 @@ export function checkYouTubeDraft(title, body, media) {
 }
 
 /**
+ * @param {string} body
+ * @param {ReadonlyArray<Attachment>} media
+ */
+function checkInstagramReel(body, media) {
+	// The published Reel uses one caption, even when the original draft has multiple segments.
+	const length = flattenThreadBody(body).length;
+	const issues = [];
+	if (length > INSTAGRAM_CAPTION_MAX) {
+		issues.push('Instagram caption is too long (max 2,200 characters)');
+	}
+	const video = media[0];
+	if (media.length === 1 && video?.mime === 'video/mp4' && video.sizeBytes === undefined) {
+		issues.push('Provide the MP4 byte size to check the Instagram Reels limit');
+	} else if (
+		media.length !== 1 ||
+		video?.mime !== 'video/mp4' ||
+		!video.sizeBytes ||
+		video.sizeBytes < 0 ||
+		video.sizeBytes > MAX_VIDEO_BYTES
+	) {
+		issues.push('Instagram Reels require exactly one MP4 video up to 95 MB');
+	}
+	return {
+		platform: 'instagram',
+		ok: issues.length === 0,
+		lengths: [length],
+		max: INSTAGRAM_CAPTION_MAX,
+		issues
+	};
+}
+
+/**
  * @param {{
  *   body: string,
  *   platforms: LimitedPlatform[],
@@ -59,6 +92,7 @@ export function preflightComposerDraft(input) {
 	const media = input.media ?? [];
 	const checks = input.platforms.map((platform) => {
 		const body = input.overrides?.[platform] ?? input.body;
+		if (platform === 'instagram') return checkInstagramReel(body, media);
 		const segments =
 			platform === 'linkedin' || platform === 'youtube'
 				? [flattenThreadBody(body)]

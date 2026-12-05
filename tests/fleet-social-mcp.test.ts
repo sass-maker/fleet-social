@@ -1,6 +1,8 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { expect, it, vi } from 'vitest';
+import { joinThreadTexts, resolvePublishSegments } from '$lib/domain/thread-segments';
+import { instagramProvider } from '$lib/server/providers/instagram';
 import { buildFleetSocialMcp, buildFleetSocialOfflineMcp } from '../scripts/fleet-social-mcp.mjs';
 
 it('reads approval and forwards only the approved delivery through the MCP protocol', async () => {
@@ -313,6 +315,60 @@ it('checks whole drafts by destination, with the composer’s thread and attachm
 		expect(valid.structuredContent).toMatchObject({
 			ok: true,
 			checks: [{ platform: 'youtube', ok: true, issues: [] }]
+		});
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('matches the Instagram Reel caption and MP4 envelope used at delivery without contacting Instagram', async () => {
+	const server = buildFleetSocialOfflineMcp();
+	const client = new Client({ name: 'fleet-social-reel-preflight-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	try {
+		const body = 'Ignored default';
+		const max = 95_000_000;
+		const instagram = (
+			caption: string,
+			media: Array<{ mime: string; sizeBytes?: number; segmentIndex?: number }>
+		) =>
+			client.callTool({
+				name: 'preflight_fleet_social_draft',
+				arguments: { body, platforms: ['instagram'], overrides: { instagram: caption }, media }
+			});
+		const mp4 = { mime: 'video/mp4', sizeBytes: max, segmentIndex: 1 };
+		for (const { caption, media, ok } of [
+			{ caption: ' ' + '😀'.repeat(1098) + '\r\n---\r\nHi ', media: [mp4], ok: true },
+			{ caption: '😀'.repeat(1101), media: [mp4], ok: false },
+			{ caption: '', media: [{ ...mp4, sizeBytes: 1 }], ok: true },
+			{ caption: 'Reel copy', media: [{ ...mp4, sizeBytes: 0 }], ok: false },
+			{ caption: 'Reel copy', media: [{ ...mp4, sizeBytes: max + 1 }], ok: false },
+			{ caption: 'Reel copy', media: [{ mime: 'image/png', sizeBytes: 100 }], ok: false },
+			{ caption: 'Reel copy', media: [mp4, mp4], ok: false },
+			{ caption: 'Reel copy', media: [], ok: false }
+		]) {
+			const text = joinThreadTexts(
+				resolvePublishSegments(caption, () => false).map((part) => part.text)
+			);
+			const issues = instagramProvider
+				.validate({ text, media: media.map(({ mime, sizeBytes }) => ({ mime, size: sizeBytes })) })
+				.map(({ message }) => message);
+			const result = await instagram(caption, media);
+			expect(result.isError).toBeFalsy();
+			expect(result.structuredContent).toEqual({
+				ok,
+				checks: [{ platform: 'instagram', ok, lengths: [text.length], max: 2200, issues }]
+			});
+			expect(JSON.stringify(result)).not.toContain(body);
+			expect(JSON.stringify(result)).not.toContain('Reel copy');
+		}
+		const incomplete = await instagram('Reel copy', [{ mime: 'video/mp4' }]);
+		expect(incomplete.structuredContent).toMatchObject({
+			ok: false,
+			checks: [{ issues: ['Provide the MP4 byte size to check the Instagram Reels limit'] }]
 		});
 	} finally {
 		await client.close();
