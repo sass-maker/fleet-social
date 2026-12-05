@@ -76,6 +76,12 @@ Send a canonical active `projectId` and a stable `sourceRef` for idempotency:
 
 The first request creates a draft; a repeated `(projectId, sourceRef)` returns the existing draft without changing its content. The owner selects connected destinations and approves the saved revision in Compose. Any copy, media, platform variant, or destination change requires renewed approval. If a provider response is uncertain, Posts asks the owner to inspect that account and record the live post URL or confirm no post exists before a manual retry.
 
+## Submit draft copy with a local MCP client
+
+Provide the instance origin and a personal key with the **Fleet draft intake** scope through `FLEET_SOCIAL_MCP_INTAKE_KEY` to enable `create_fleet_social_draft`. Supply an active project ID, source reference, and draft copy. The reply gives the draft ID and whether it already existed. The owner opens the draft in Fleet Social, selects destinations, and approves the saved revision. Keep the same source reference when retrying a draft submission.
+
+The instance uses one active personal API key. To configure both workspace reads and draft intake in one client, the same key must be authorized for both scopes and supplied explicitly in both settings. The separate approved-scheduling token can be used alongside it.
+
 ## Schedule with a local MCP client
 
 In Fleet Social Settings, generate the separate **MCP approved scheduling** token. It does not replace your personal API key, and you can revoke it independently. The token is shown once. Configure your client to run `node /absolute/path/to/fleet-social/scripts/fleet-social-mcp.mjs` after installing the repository's development dependencies. Set `FLEET_SOCIAL_BASE_URL` to the instance's HTTPS origin and provide the token through your client's environment as `FLEET_SOCIAL_MCP_SCHEDULE_KEY`. Existing schedule-scoped API keys continue to work. If Cloudflare Access also protects that origin, configure both `FLEET_SOCIAL_ACCESS_CLIENT_ID` and `FLEET_SOCIAL_ACCESS_CLIENT_SECRET`; the MCP client sends them only to the configured HTTPS origin.

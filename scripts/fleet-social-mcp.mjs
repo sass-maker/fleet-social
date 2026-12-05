@@ -42,6 +42,11 @@ const approvedDestinationIds = z
 	.min(1)
 	.max(50)
 	.refine((ids) => new Set(ids).size === ids.length, 'Pass each destination once');
+const sourceReference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,199}$/);
+const intakeResponse = z.object({
+	draft: z.object({ id: entityId, projectId: entityId, sourceRef: sourceReference }),
+	existing: z.literal(true).optional()
+});
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 const dateTime = z.iso.datetime({ offset: true });
 const approvalResult = z.object({
@@ -87,13 +92,49 @@ const scheduleReceiptResult = z.object({
 	})
 });
 
-/** @type {Record<number, string>} */
-const errors = {
-	400: 'Fleet Social rejected the destination, revision or schedule time.',
-	401: 'Fleet Social did not accept the configured scheduling key.',
-	403: 'Fleet Social denied this operation for the configured scheduling key.',
-	404: 'Fleet Social could not find that draft.',
-	409: 'The draft approval or delivery state changed. Check the draft in Fleet Social.'
+const scheduleErrors = new Map([
+	[400, 'Fleet Social rejected the destination, revision or schedule time.'],
+	[401, 'Fleet Social did not accept the configured scheduling key.'],
+	[403, 'Fleet Social denied this operation for the configured scheduling key.'],
+	[404, 'Fleet Social could not find that draft.'],
+	[409, 'The draft approval or delivery state changed. Check the draft in Fleet Social.']
+]);
+const intakeErrors = new Map([
+	[
+		400,
+		'Fleet Social rejected the draft intake fields. Check the active project and source reference.'
+	],
+	[401, 'Fleet Social did not accept the configured draft intake key.'],
+	[403, 'Fleet Social denied draft intake for the configured key.'],
+	[
+		409,
+		'Fleet Social could not confirm creation. Check the existing draft before retrying with the same source reference.'
+	]
+]);
+const responses = {
+	schedule: {
+		unavailable: 'Fleet Social was unavailable. Check delivery state before retrying a schedule.',
+		invalid: 'Fleet Social returned an unexpected response. Check the draft before retrying.',
+		rejected: /** @param {number} status */ (status) =>
+			scheduleErrors.get(status) ?? 'Fleet Social could not complete the request.'
+	},
+	read: {
+		unavailable: 'Fleet Social workspace reads are unavailable.',
+		invalid: 'Fleet Social returned an unexpected workspace response.',
+		rejected: /** @param {number} status */ (status) =>
+			status === 401 || status === 403
+				? 'Fleet Social workspace reads require a valid read-only API key.'
+				: 'Fleet Social could not read that workspace view.'
+	},
+	intake: {
+		unavailable:
+			'Fleet Social did not respond. Check for the draft before retrying with the same source reference.',
+		invalid:
+			'Fleet Social returned an unexpected draft intake response. Check for the draft before retrying.',
+		rejected: /** @param {number} status */ (status) =>
+			intakeErrors.get(status) ??
+			'Fleet Social could not confirm draft intake. Check for the draft before retrying.'
+	}
 };
 
 /** @param {string} text */
@@ -105,7 +146,7 @@ function message(text, isError = false) {
  * @param {string} instructions
  */
 function createFleetSocialServer(instructions) {
-	const server = new McpServer({ name: 'fleet-social', version: '0.2.0' }, { instructions });
+	const server = new McpServer({ name: 'fleet-social', version: '0.3.0' }, { instructions });
 	server.registerTool(
 		'validate_fleet_social_copy',
 		{
@@ -205,11 +246,12 @@ export function buildFleetSocialOfflineMcp() {
 	);
 }
 
-/** @param {{baseUrl: string, token?: string, readToken?: string, accessClientId?: string, accessClientSecret?: string, fetchImpl?: typeof fetch}} options */
+/** @param {{baseUrl: string, token?: string, readToken?: string, intakeToken?: string, accessClientId?: string, accessClientSecret?: string, fetchImpl?: typeof fetch}} options */
 export function buildFleetSocialMcp({
 	baseUrl,
 	token,
 	readToken,
+	intakeToken,
 	accessClientId,
 	accessClientSecret,
 	fetchImpl = fetch
@@ -229,37 +271,53 @@ export function buildFleetSocialMcp({
 	if (readToken && !/^cog_[a-fA-F0-9]{64}$/.test(readToken)) {
 		throw new Error('Set FLEET_SOCIAL_MCP_READ_KEY to a read-only API key.');
 	}
-	if (!token && !readToken) {
-		throw new Error('Configure a Fleet Social scheduling key, a read-only API key, or both.');
+	if (intakeToken && !/^cog_[a-fA-F0-9]{64}$/.test(intakeToken)) {
+		throw new Error('Set FLEET_SOCIAL_MCP_INTAKE_KEY to a Fleet Social draft intake key.');
 	}
-	if (token && token === readToken) {
-		throw new Error('Use separate Fleet Social credentials for scheduling and workspace reads.');
+	if (!token && !readToken && !intakeToken) {
+		throw new Error('Configure a Fleet Social scheduling, read or draft intake key.');
+	}
+	if (token && (token === readToken || token === intakeToken)) {
+		throw new Error('Use a separate Fleet Social credential for approved scheduling.');
+	}
+	if (readToken && intakeToken && readToken !== intakeToken) {
+		throw new Error(
+			'Fleet Social uses one active personal API key. Configure the same key with both Read and Draft intake scopes.'
+		);
 	}
 	if (Boolean(accessClientId) !== Boolean(accessClientSecret)) {
 		throw new Error('Configure both Cloudflare Access service-token values or neither.');
 	}
 
 	const server = createFleetSocialServer(
-		token
-			? 'Use get_draft_approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social. Use get_approved_schedule_receipt to read schedule status for that same current approval revision.'
-			: 'Read Fleet Social draft summaries, deliveries, insights and connected accounts for the account that granted read access.'
+		[
+			token &&
+				'Use get_draft_approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social. Use get_approved_schedule_receipt to read schedule status for that same current approval revision.',
+			readToken &&
+				'Read Fleet Social draft summaries, deliveries, insights and connected accounts for the account that granted read access.',
+			intakeToken &&
+				'Create project-attributed drafts for owner review with create_fleet_social_draft and a stable source reference.'
+		]
+			.filter(Boolean)
+			.join(' ')
 	);
+	const credentials = { schedule: token, read: readToken, intake: intakeToken };
 
 	/**
 	 * @template Result
 	 * @param {string} path
 	 * @param {import('zod').ZodType<Result>} schema
 	 * @param {Record<string, unknown>} [input]
-	 * @param {string} [credential]
+	 * @param {'schedule' | 'read' | 'intake'} [purpose]
 	 */
-	async function call(path, schema, input, credential = token) {
-		const isWorkspaceRead = credential === readToken;
+	async function call(path, schema, input, purpose = 'schedule') {
+		const messages = responses[purpose];
 		let response;
 		try {
 			response = await fetchImpl(new URL(path, base), {
 				method: input ? 'POST' : 'GET',
 				headers: {
-					Authorization: 'Bearer ' + credential,
+					Authorization: 'Bearer ' + credentials[purpose],
 					Accept: 'application/json',
 					...(accessClientId && accessClientSecret
 						? {
@@ -274,43 +332,66 @@ export function buildFleetSocialMcp({
 				signal: AbortSignal.timeout(8000)
 			});
 		} catch {
-			return message(
-				isWorkspaceRead
-					? 'Fleet Social workspace reads are unavailable.'
-					: 'Fleet Social was unavailable. Check delivery state before retrying a schedule.',
-				true
-			);
+			return message(messages.unavailable, true);
 		}
-		if (!response.ok) {
-			return message(
-				isWorkspaceRead
-					? response.status === 401 || response.status === 403
-						? 'Fleet Social workspace reads require a valid read-only API key.'
-						: 'Fleet Social could not read that workspace view.'
-					: (errors[response.status] ?? 'Fleet Social could not complete the request.'),
-				true
-			);
-		}
+		if (!response.ok) return message(messages.rejected(response.status), true);
 		const result = schema.safeParse(await response.json().catch(() => null));
-		if (!result.success) {
-			return message(
-				isWorkspaceRead
-					? 'Fleet Social returned an unexpected workspace response.'
-					: 'Fleet Social returned an unexpected response. Check the draft before retrying.',
-				true
-			);
-		}
+		if (!result.success) return message(messages.invalid, true);
 		return result.data;
 	}
 
 	if (readToken) {
 		registerFleetSocialWorkspaceReads(server, async (path, schema) => {
-			const data = await call(path, schema, undefined, readToken);
+			const data = await call(path, schema, undefined, 'read');
 			if ('isError' in data && Array.isArray(data.content)) {
 				return /** @type {import('@modelcontextprotocol/sdk/types.js').CallToolResult} */ (data);
 			}
 			return { ...message(JSON.stringify(data)), structuredContent: data };
 		});
+	}
+	if (intakeToken) {
+		server.registerTool(
+			'create_fleet_social_draft',
+			{
+				title: 'Create a Fleet Social draft',
+				description:
+					'Send copy for one active Fleet project to Fleet Social for owner review. Use the same source reference when retrying the same draft. Returns the draft identity and whether it already existed.',
+				inputSchema: z.strictObject({
+					projectId: entityId,
+					sourceRef: sourceReference,
+					baseBody: z.string().max(100_000),
+					title: z.string().trim().max(200).optional()
+				}),
+				annotations: {
+					readOnlyHint: false,
+					destructiveHint: false,
+					idempotentHint: true,
+					openWorldHint: false
+				}
+			},
+			async (input) => {
+				const result = await call(
+					'/api/drafts',
+					intakeResponse,
+					{ ...input, selectedConnectionIds: [] },
+					'intake'
+				);
+				if ('isError' in result) return result;
+				const { id, projectId, sourceRef } = result.draft;
+				if (projectId !== input.projectId || sourceRef !== input.sourceRef) {
+					return message(responses.intake.invalid, true);
+				}
+				const draft = { draftId: id, projectId, sourceRef, existing: result.existing === true };
+				return {
+					...message(
+						draft.existing
+							? 'A draft already exists for this source.'
+							: 'Draft created for owner review.'
+					),
+					structuredContent: draft
+				};
+			}
+		);
 	}
 	if (!token) return server;
 
@@ -424,13 +505,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 						baseUrl: process.env.FLEET_SOCIAL_BASE_URL ?? '',
 						token: process.env.FLEET_SOCIAL_MCP_SCHEDULE_KEY,
 						readToken: process.env.FLEET_SOCIAL_MCP_READ_KEY,
+						intakeToken: process.env.FLEET_SOCIAL_MCP_INTAKE_KEY,
 						accessClientId: process.env.FLEET_SOCIAL_ACCESS_CLIENT_ID,
 						accessClientSecret: process.env.FLEET_SOCIAL_ACCESS_CLIENT_SECRET
 					});
 		await server.connect(new StdioServerTransport());
 	} catch {
 		console.error(
-			'Provide the HTTPS Fleet Social origin and a scheduling key or read-only API key, or pass --offline for local draft checks.'
+			'Provide the HTTPS Fleet Social origin and a scheduling, read or draft intake key, or pass --offline for local draft checks.'
 		);
 		process.exitCode = 1;
 	}
