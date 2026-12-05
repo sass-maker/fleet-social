@@ -1,5 +1,14 @@
 const utf8Encoder = new TextEncoder();
 
+export const PLATFORM_LIMITS = /** @type {const} */ ({
+	bluesky: 300,
+	mastodon: 500,
+	linkedin: 3000,
+	threads: 500,
+	youtube: 5000,
+	x: 280
+});
+
 /** @typedef {{ok: boolean, length: number, max: number, message?: string}} TextValidation */
 
 /** @param {string} text */
@@ -53,9 +62,10 @@ function tooLong(length, max, label) {
 
 /**
  * @param {string} text
+ * @param {number} [maxGraphemes]
  * @returns {TextValidation}
  */
-export function validateBlueskyText(text, maxGraphemes = 300) {
+export function validateBlueskyText(text, maxGraphemes = PLATFORM_LIMITS.bluesky) {
 	const length = countGraphemes(text);
 	if (length > maxGraphemes) {
 		return {
@@ -79,9 +89,10 @@ export function validateBlueskyText(text, maxGraphemes = 300) {
 
 /**
  * @param {string} text
+ * @param {number} [maxChars]
  * @returns {TextValidation}
  */
-export function validateMastodonText(text, maxChars = 500) {
+export function validateMastodonText(text, maxChars = PLATFORM_LIMITS.mastodon) {
 	const length = mastodonWeightedLength(text);
 	if (length > maxChars) {
 		return {
@@ -94,9 +105,9 @@ export function validateMastodonText(text, maxChars = 500) {
 	return { ok: true, length, max: maxChars };
 }
 
-export const LINKEDIN_MAX_CHARS = 3000;
-export const THREADS_MAX_CHARS = 500;
-export const X_MAX_CHARS = 280;
+export const LINKEDIN_MAX_CHARS = PLATFORM_LIMITS.linkedin;
+export const THREADS_MAX_CHARS = PLATFORM_LIMITS.threads;
+export const X_MAX_CHARS = PLATFORM_LIMITS.x;
 
 /**
  * @param {string} text

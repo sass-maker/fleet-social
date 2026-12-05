@@ -52,7 +52,12 @@ it('creates one reviewable draft through the real route and preserves it on repe
 		await server.connect(serverTransport);
 		await client.connect(clientTransport);
 		const { tools } = await client.listTools();
-		expect(tools.map((tool) => tool.name)).toEqual(['validate_fleet_social_copy', TOOL]);
+		expect(tools.map((tool) => tool.name)).toEqual([
+			'validate_fleet_social_copy',
+			'preflight_fleet_social_media',
+			'preflight_fleet_social_draft',
+			TOOL
+		]);
 		expect(tools.find((tool) => tool.name === TOOL)?.annotations).toMatchObject({
 			readOnlyHint: false,
 			destructiveHint: false,

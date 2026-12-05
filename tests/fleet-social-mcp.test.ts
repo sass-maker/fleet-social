@@ -1,6 +1,8 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { expect, it, vi } from 'vitest';
+import { joinThreadTexts, resolvePublishSegments } from '$lib/domain/thread-segments';
+import { instagramProvider } from '$lib/server/providers/instagram';
 import { buildFleetSocialMcp, buildFleetSocialOfflineMcp } from '../scripts/fleet-social-mcp.mjs';
 
 it('reads approval and forwards only the approved delivery through the MCP protocol', async () => {
@@ -59,6 +61,8 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 		const list = await client.listTools();
 		expect(list.tools.map((tool) => tool.name)).toEqual([
 			'validate_fleet_social_copy',
+			'preflight_fleet_social_media',
+			'preflight_fleet_social_draft',
 			'list_fleet_social_drafts',
 			'list_fleet_social_delivery_queue',
 			'get_fleet_social_delivery_insights',
@@ -154,6 +158,8 @@ it('continues to accept existing schedule-scoped API keys', async () => {
 	try {
 		expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
 			'validate_fleet_social_copy',
+			'preflight_fleet_social_media',
+			'preflight_fleet_social_draft',
 			'get_draft_approval',
 			'schedule_approved_draft',
 			'get_approved_schedule_receipt'
@@ -205,7 +211,11 @@ it('checks platform copy limits locally and exposes no account tools in offline 
 	try {
 		const tool = 'validate_fleet_social_copy';
 		const list = await client.listTools();
-		expect(list.tools.map((entry) => entry.name)).toEqual([tool]);
+		expect(list.tools.map((entry) => entry.name)).toEqual([
+			tool,
+			'preflight_fleet_social_media',
+			'preflight_fleet_social_draft'
+		]);
 		expect(list.tools[0].annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
 		const text = 'a'.repeat(301);
 		const result = await client.callTool({
@@ -226,6 +236,204 @@ it('checks platform copy limits locally and exposes no account tools in offline 
 			arguments: { text: 'a'.repeat(20_001) }
 		});
 		expect(tooLong.isError).toBe(true);
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('checks whole drafts by destination, with the composer’s thread and attachment rules', async () => {
+	const server = buildFleetSocialOfflineMcp();
+	const client = new Client({ name: 'fleet-social-draft-preflight-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	try {
+		const name = 'preflight_fleet_social_draft';
+		const tool = (await client.listTools()).tools.find((tool) => tool.name === name);
+		expect(tool?.annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
+		const firstPost = 'a'.repeat(280);
+		const result = await client.callTool({
+			name,
+			arguments: {
+				body: firstPost + '\r\n---\r\n' + 'b'.repeat(21),
+				platforms: ['x', 'linkedin', 'threads', 'mastodon', 'youtube'],
+				overrides: {
+					x: null,
+					threads: Array.from({ length: 6 }, (_, i) => `https://example.test/${i}`).join(' '),
+					mastodon: ''
+				},
+				mastodonPoll: { options: ['One'], expiresIn: 300 },
+				youtubeTitle: 'A title',
+				media: [
+					{ mime: 'video/mp4', segmentIndex: 0 },
+					{ mime: 'image/png', segmentIndex: 1 }
+				]
+			}
+		});
+		expect(result.isError).toBeFalsy();
+		expect(result.structuredContent).toMatchObject({
+			ok: false,
+			checks: [
+				{ platform: 'x', ok: true, lengths: [280, 21], max: 280, issues: [] },
+				{
+					platform: 'linkedin',
+					ok: false,
+					lengths: [303],
+					issues: ['LinkedIn video posts cannot include images']
+				},
+				{
+					platform: 'threads',
+					ok: false,
+					issues: ['Threads allows max 5 links per post (6 found)']
+				},
+				{
+					platform: 'mastodon',
+					ok: false,
+					lengths: [0],
+					issues: ['Poll needs at least 2 options']
+				},
+				{
+					platform: 'youtube',
+					ok: false,
+					lengths: [303],
+					issues: ['YouTube needs exactly one MP4 video']
+				}
+			]
+		});
+		expect(JSON.stringify(result)).not.toContain(firstPost);
+		expect(JSON.stringify(result)).not.toContain('https://example.test');
+		const valid = await client.callTool({
+			name,
+			arguments: {
+				body: 'Short description',
+				platforms: ['youtube'],
+				youtubeTitle: 'A title',
+				media: [{ mime: 'video/mp4' }]
+			}
+		});
+		expect(valid.structuredContent).toMatchObject({
+			ok: true,
+			checks: [{ platform: 'youtube', ok: true, issues: [] }]
+		});
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('matches the Instagram Reel caption and MP4 envelope used at delivery without contacting Instagram', async () => {
+	const server = buildFleetSocialOfflineMcp();
+	const client = new Client({ name: 'fleet-social-reel-preflight-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	try {
+		const body = 'Ignored default';
+		const max = 95_000_000;
+		const instagram = (
+			caption: string,
+			media: Array<{ mime: string; sizeBytes?: number; segmentIndex?: number }>
+		) =>
+			client.callTool({
+				name: 'preflight_fleet_social_draft',
+				arguments: { body, platforms: ['instagram'], overrides: { instagram: caption }, media }
+			});
+		const mp4 = { mime: 'video/mp4', sizeBytes: max, segmentIndex: 1 };
+		for (const { caption, media, ok } of [
+			{ caption: ' ' + '😀'.repeat(1098) + '\r\n---\r\nHi ', media: [mp4], ok: true },
+			{ caption: '😀'.repeat(1101), media: [mp4], ok: false },
+			{ caption: '', media: [{ ...mp4, sizeBytes: 1 }], ok: true },
+			{ caption: 'Reel copy', media: [{ ...mp4, sizeBytes: 0 }], ok: false },
+			{ caption: 'Reel copy', media: [{ ...mp4, sizeBytes: max + 1 }], ok: false },
+			{ caption: 'Reel copy', media: [{ mime: 'image/png', sizeBytes: 100 }], ok: false },
+			{ caption: 'Reel copy', media: [mp4, mp4], ok: false },
+			{ caption: 'Reel copy', media: [], ok: false }
+		]) {
+			const text = joinThreadTexts(
+				resolvePublishSegments(caption, () => false).map((part) => part.text)
+			);
+			const issues = instagramProvider
+				.validate({ text, media: media.map(({ mime, sizeBytes }) => ({ mime, size: sizeBytes })) })
+				.map(({ message }) => message);
+			const result = await instagram(caption, media);
+			expect(result.isError).toBeFalsy();
+			expect(result.structuredContent).toEqual({
+				ok,
+				checks: [{ platform: 'instagram', ok, lengths: [text.length], max: 2200, issues }]
+			});
+			expect(JSON.stringify(result)).not.toContain(body);
+			expect(JSON.stringify(result)).not.toContain('Reel copy');
+		}
+		const incomplete = await instagram('Reel copy', [{ mime: 'video/mp4' }]);
+		expect(incomplete.structuredContent).toMatchObject({
+			ok: false,
+			checks: [{ issues: ['Provide the MP4 byte size to check the Instagram Reels limit'] }]
+		});
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('preflights media format and byte size through the offline MCP connection', async () => {
+	const server = buildFleetSocialOfflineMcp();
+	const client = new Client({ name: 'fleet-social-media-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	const tool = 'preflight_fleet_social_media';
+	try {
+		const media = (await client.listTools()).tools.find(({ name }) => name === tool);
+		expect(media?.annotations).toMatchObject({
+			readOnlyHint: true,
+			idempotentHint: true,
+			openWorldHint: false
+		});
+		const pngHeader = '89504e470d0a1a0a';
+		const result = await client.callTool({
+			name: tool,
+			arguments: {
+				files: [
+					{ mime: 'image/jpeg', sizeBytes: 100, headerHex: pngHeader },
+					{ mime: 'video/mp4', sizeBytes: 95_000_000, headerHex: '000000186674797069736f6d' },
+					{ mime: 'image/webp', sizeBytes: 16_000_001 },
+					{ mime: 'video/mp4', sizeBytes: 100, headerHex: pngHeader },
+					{ mime: 'image/gif', sizeBytes: 100 }
+				]
+			}
+		});
+		expect(result.structuredContent).toEqual({
+			ok: false,
+			checks: [
+				{ ok: true, basis: 'file-signature', maxBytes: 16_000_000, mime: 'image/png' },
+				{ ok: true, basis: 'file-signature', maxBytes: 95_000_000, mime: 'video/mp4' },
+				{
+					ok: false,
+					basis: 'declared-type',
+					maxBytes: 16_000_000,
+					message: 'File too large (max 16MB)'
+				},
+				{
+					ok: false,
+					basis: 'file-signature',
+					maxBytes: 95_000_000,
+					message: 'File does not look like an MP4 video'
+				},
+				{ ok: true, basis: 'declared-type', maxBytes: 16_000_000, mime: 'image/gif' }
+			]
+		});
+		expect(JSON.stringify(result)).not.toContain(pngHeader);
+		const inconsistent = await client.callTool({
+			name: tool,
+			arguments: { files: [{ mime: 'image/png', sizeBytes: 1, headerHex: pngHeader }] }
+		});
+		expect(inconsistent.isError).toBe(true);
+		const invalidPathInput = await client.callTool({
+			name: tool,
+			arguments: { files: [{ mime: 'image/png', sizeBytes: 100, filePath: '/tmp/sample.png' }] }
+		});
+		expect(invalidPathInput.isError).toBe(true);
 	} finally {
 		await client.close();
 		await server.close();

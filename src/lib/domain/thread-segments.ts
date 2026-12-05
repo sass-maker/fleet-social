@@ -1,14 +1,11 @@
 import { PREVIEW_PRIORITY } from './platforms';
-export const THREAD_DELIMITER = '\n---\n';
-
-export function splitThreadSegments(body: string): string[] {
-	if (body == null || body === '') return [''];
-	// Pasted Windows text uses \r\n: normalize or the delimiter never matches
-	// and a whole thread collapses into one card.
-	const normalized = body.replace(/\r\n/g, '\n');
-	if (!normalized.includes(THREAD_DELIMITER)) return [normalized];
-	return normalized.split(THREAD_DELIMITER);
-}
+import { splitThreadSegments, THREAD_DELIMITER } from './thread-text.js';
+export {
+	flattenThreadBody,
+	joinThreadTexts,
+	splitThreadSegments,
+	THREAD_DELIMITER
+} from './thread-text.js';
 
 export function resolvePublishSegments(
 	body: string,
@@ -30,22 +27,6 @@ export function joinThreadSegments(segments: string[]): string {
 	if (!segments.length) return '';
 	if (segments.length === 1) return segments[0] ?? '';
 	return segments.join(THREAD_DELIMITER);
-}
-
-/**
- * Flatten segment texts into one post (LinkedIn and YouTube have no threads): trimmed,
- * non-empty texts joined by a blank line, matching the composer preview.
- */
-export function joinThreadTexts(texts: Array<string | null | undefined>): string {
-	return texts
-		.map((t) => (t ?? '').trim())
-		.filter(Boolean)
-		.join('\n\n');
-}
-
-/** Body-level flatten for single-post previews and character counters. */
-export function flattenThreadBody(body: string): string {
-	return joinThreadTexts(splitThreadSegments(body));
 }
 
 // Max over the same segments the preview cards show (untrimmed, empties kept),
