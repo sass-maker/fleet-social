@@ -64,6 +64,7 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 			'preflight_fleet_social_media',
 			'preflight_fleet_social_draft',
 			'list_fleet_social_drafts',
+			'get_fleet_social_draft',
 			'list_fleet_social_delivery_queue',
 			'get_fleet_social_delivery_insights',
 			'list_fleet_social_connections',
