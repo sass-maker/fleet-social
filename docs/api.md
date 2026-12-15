@@ -80,7 +80,7 @@ The first request creates a draft; a repeated `(projectId, sourceRef)` returns t
 
 Provide the instance origin and a personal key with the **Fleet draft intake** scope through `FLEET_SOCIAL_MCP_INTAKE_KEY` to enable `create_fleet_social_draft`. Supply an active project ID, source reference, and draft copy. The reply gives the draft ID and whether it already existed. The owner opens the draft in Fleet Social, selects destinations, and approves the saved revision. Keep the same source reference when retrying a draft submission.
 
-The instance uses one active personal API key. To configure both workspace reads and draft intake in one client, the same key must be authorized for both scopes and supplied explicitly in both settings. The separate approved-scheduling token can be used alongside it.
+Choose either workspace reads or draft intake. Reads require a read-only key, and generating an intake key revokes the previous personal key. Leave the unused key setting unset. Either mode can also use the separate approved-scheduling token.
 
 ## Schedule with a local MCP client
 

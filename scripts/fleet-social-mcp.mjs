@@ -280,9 +280,9 @@ export function buildFleetSocialMcp({
 	if (token && (token === readToken || token === intakeToken)) {
 		throw new Error('Use a separate Fleet Social credential for approved scheduling.');
 	}
-	if (readToken && intakeToken && readToken !== intakeToken) {
+	if (readToken && intakeToken) {
 		throw new Error(
-			'Fleet Social uses one active personal API key. Configure the same key with both Read and Draft intake scopes.'
+			'Fleet Social uses one active personal API key. Choose either read-only access or draft intake.'
 		);
 	}
 	if (Boolean(accessClientId) !== Boolean(accessClientSecret)) {

@@ -104,10 +104,13 @@ it('creates one reviewable draft through the real route and preserves it on repe
 	}
 });
 
-it('rejects unexpected receipt identity and separate credentials for the single personal key slot', async () => {
+it('rejects unexpected receipt identity and combining read and intake credentials', async () => {
 	expect(() =>
 		buildFleetSocialMcp({ baseUrl: origin, readToken: key, intakeToken: 'cog_' + 'c'.repeat(64) })
 	).toThrow('one active personal API key');
+	expect(() => buildFleetSocialMcp({ baseUrl: origin, readToken: key, intakeToken: key })).toThrow(
+		'one active personal API key'
+	);
 	expect(() => buildFleetSocialMcp({ baseUrl: origin, token: key, intakeToken: key })).toThrow(
 		'separate Fleet Social credential'
 	);
@@ -125,7 +128,7 @@ it('rejects unexpected receipt identity and separate credentials for the single 
 	const server = buildFleetSocialMcp({
 		baseUrl: origin,
 		intakeToken: key,
-		readToken: key,
+		token: 'sched_' + 'e'.repeat(64),
 		fetchImpl
 	});
 	const client = new Client({ name: 'fleet-social-invalid-intake-test', version: '1' });
@@ -135,8 +138,9 @@ it('rejects unexpected receipt identity and separate credentials for the single 
 		await client.connect(clientTransport);
 		const { tools } = await client.listTools();
 		expect(tools.map((tool) => tool.name)).toEqual(
-			expect.arrayContaining(['list_fleet_social_drafts', TOOL])
+			expect.arrayContaining(['get_draft_approval', TOOL])
 		);
+		expect(tools.some((tool) => tool.name === 'list_fleet_social_drafts')).toBe(false);
 		const result = await client.callTool({ name: TOOL, arguments: intake });
 		expect(result).toMatchObject({ isError: true });
 		expect(JSON.stringify(result)).not.toContain('private response body');
