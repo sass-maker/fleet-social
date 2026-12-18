@@ -179,7 +179,13 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 					'INSERT INTO sessions (id,token,user_id,expires_at,mfa_verified,created_at,last_seen_at) VALUES (?,?,?,?,?,?,?)'
 				)
 				.bind(id, 'private-token-' + id, user, future, verified, created, seen);
-		const seedDraft = (id: string, user: string, updated: number, approved: boolean) =>
+		const seedDraft = (
+			id: string,
+			user: string,
+			updated: number,
+			approved: boolean,
+			approvedAt: number | null = approved ? old : null
+		) =>
 			db
 				.prepare(
 					'INSERT INTO drafts (id,user_id,base_body,approval_hash,approved_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?)'
@@ -189,7 +195,7 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 					user,
 					'private fixture draft body',
 					approved ? 'private-approval-hash' : null,
-					approved ? old : null,
+					approvedAt,
 					old,
 					updated
 				);
@@ -225,11 +231,17 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 			seedDraft('draft-d', 'account-d', old, false),
 			seedDraft('draft-e', 'account-e', future, false),
 			seedDraft('draft-c-pinned', 'account-c', old, false),
+			seedDraft('draft-c-equal', 'account-c', old, true, recent),
+			seedDraft('draft-d-late', 'account-d', old, true, recent + 1),
+			seedDraft('draft-e-missing', 'account-e', old, true, null),
 			seedConnection('conn-c', 'account-c'),
 			seedConnection('conn-d', 'account-d'),
 			seedConnection('conn-e', 'account-e'),
 			seedDelivery('delivery-c', 'draft-c', 'conn-c', 'published', recent, false),
 			seedDelivery('delivery-c-pinned', 'draft-c-pinned', 'conn-c', 'published', recent, true),
+			seedDelivery('delivery-c-equal', 'draft-c-equal', 'conn-c', 'published', recent, false),
+			seedDelivery('delivery-d-late', 'draft-d-late', 'conn-d', 'published', recent, false),
+			seedDelivery('delivery-e-missing', 'draft-e-missing', 'conn-e', 'published', recent, false),
 			seedDelivery('delivery-d', 'draft-d', 'conn-d', 'published', recent, false),
 			seedDelivery('delivery-e', 'draft-e', 'conn-e', 'failed', recent, true),
 			seedDelivery('delivery-c-old', 'draft-c', 'conn-e', 'published', old, true),
@@ -243,7 +255,7 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 			reason: 'measured',
 			unit: 'users',
 			count: 3,
-			actionEvents: 6,
+			actionEvents: 7,
 			sampled: false
 		});
 		expect(Object.keys(result).sort()).toEqual(
@@ -272,7 +284,7 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 		);
 		expect(result.window).toBe(String(result.windowStart) + ' to ' + String(result.windowEnd));
 		// Reading is side-effect free and does not manufacture any usage events.
-		expect(await capture()).toMatchObject({ count: 3, actionEvents: 6 });
+		expect(await capture()).toMatchObject({ count: 3, actionEvents: 7 });
 	});
 
 	it('keeps current windows measurable when retained history exceeds the candidate budget', async () => {
@@ -392,6 +404,41 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 			);
 			expect(plan).not.toEqual(expect.arrayContaining([expect.stringMatching(/^SCAN d(?: |$)/)]));
 			expect(await capture()).toMatchObject({ status: 'available', count: 1, actionEvents: 3 });
+		}
+	});
+
+	it.each([
+		['sessions_expires_idx', 'CREATE INDEX sessions_expires_idx ON sessions(expires_at)'],
+		[
+			'drafts_user_updated_idx',
+			'CREATE INDEX drafts_user_updated_idx ON drafts(user_id,updated_at)'
+		],
+		[
+			'publish_targets_status_updated_idx',
+			'CREATE INDEX publish_targets_status_updated_idx ON publish_targets(status,updated_at)'
+		]
+	])('fails closed without required index %s', async (index, createIndex) => {
+		await db.batch([
+			db
+				.prepare(
+					'INSERT INTO users (id,email,password_hash,created_at,updated_at) VALUES (?,?,?,?,?)'
+				)
+				.bind('missing-index-user', 'index@example.invalid', 'synthetic', old, old),
+			db
+				.prepare('INSERT INTO drafts (id,user_id,created_at,updated_at) VALUES (?,?,?,?)')
+				.bind('missing-index-draft', 'missing-index-user', recent, recent)
+		]);
+		expect(await capture()).toMatchObject({ status: 'available', count: 1, actionEvents: 1 });
+		await db.prepare('DROP INDEX ' + index).run();
+		try {
+			expect(await capture()).toMatchObject({
+				status: 'unavailable',
+				reason: 'source-unavailable',
+				count: null,
+				actionEvents: null
+			});
+		} finally {
+			await db.prepare(createIndex).run();
 		}
 	});
 
