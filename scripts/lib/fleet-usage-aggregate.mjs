@@ -43,7 +43,8 @@ WITH
 		UNION ALL
 		SELECT user_id FROM recent_drafts
 		UNION ALL
-		SELECT d.user_id FROM recent_targets t JOIN drafts d ON d.id = t.draft_id
+		SELECT d.user_id FROM recent_targets t
+		CROSS JOIN drafts d INDEXED BY sqlite_autoindex_drafts_1 ON d.id = t.draft_id
 		WHERE t.has_revision OR (d.approval_hash IS NOT NULL AND d.approval_hash <> ''
 			AND d.approved_at <= t.updated_at)
 	)

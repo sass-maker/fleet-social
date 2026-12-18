@@ -16,6 +16,7 @@ const callerScript = `
 export default {
 	async fetch(request, env) {
 		const path = new URL(request.url).pathname;
+		if (path === '/plan') return Response.json(await env.PLAN.plan());
 		const source = path === '/disabled' ? env.DISABLED :
 			path === '/missing-schema' ? env.MISSING_SCHEMA : env.SOURCE;
 		return Response.json(path === '/args' ? await source.read('caller-filter') : await source.read());
@@ -43,7 +44,19 @@ describe('private Fleet Social usage aggregate', () => {
 			"export default { fetch() { return new Response('public fixture', { status: 404 }) } };"
 		);
 		execFileSync(process.execPath, [resolve('scripts/wrap-worker.mjs')], { cwd: temp });
-		sourceScript = readFileSync(worker, 'utf8');
+		// Inspect the exact wrapped source SQL only inside this synthetic Worker.
+		sourceScript =
+			readFileSync(worker, 'utf8') +
+			`
+export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
+	async plan() {
+		const end = Date.now();
+		const result = await this.env.DB.prepare('EXPLAIN QUERY PLAN ' + fleetUsageSql)
+			.bind(end - fleetUsageWindowMs, end).all();
+		return result.results.map(row => row.detail);
+	}
+}
+`;
 		mf = new Miniflare(
 			convertV4MiniflareOptions({
 				workers: [
@@ -54,6 +67,7 @@ describe('private Fleet Social usage aggregate', () => {
 						compatibilityDate: '2026-08-17',
 						serviceBindings: {
 							SOURCE: { name: 'source', entrypoint },
+							PLAN: { name: 'source', entrypoint: 'FleetUsagePlanFixture' },
 							DISABLED: { name: 'disabled', entrypoint },
 							MISSING_SCHEMA: { name: 'missing-schema', entrypoint }
 						}
@@ -112,7 +126,10 @@ describe('private Fleet Social usage aggregate', () => {
 	});
 
 	it('does not expose aggregate reads through public fetch or without the opt-in', async () => {
-		const source = await mf.getWorker('source');
+		// Miniflare 5.20261123.1-beta misdeclares this runtime Fetcher as a Request.
+		const source = (await mf.getWorker('source')) as unknown as {
+			fetch(url: string): Promise<Response>;
+		};
 		const response = await source.fetch('https://source.test/fleet-usage');
 		expect(response.status).toBe(404);
 		expect(await response.text()).toBe('public fixture');
@@ -265,6 +282,7 @@ describe('private Fleet Social usage aggregate', () => {
 			)
 			.bind('history-user', 'history@example.invalid', 'synthetic', old, old)
 			.run();
+		await db.prepare('ANALYZE').run();
 		await db.batch([
 			db
 				.prepare(
@@ -320,7 +338,17 @@ describe('private Fleet Social usage aggregate', () => {
 					recent
 				)
 		]);
-		expect(await capture()).toMatchObject({ status: 'available', count: 1, actionEvents: 3 });
+		for (const refreshStatistics of [false, true]) {
+			if (refreshStatistics) await db.prepare('ANALYZE').run();
+			const plan = await capture('/plan');
+			expect(plan).toEqual(
+				expect.arrayContaining([
+					expect.stringMatching(/SEARCH d USING INDEX sqlite_autoindex_drafts_1 \(id=\?\)/)
+				])
+			);
+			expect(plan).not.toEqual(expect.arrayContaining([expect.stringMatching(/^SCAN d(?: |$)/)]));
+			expect(await capture()).toMatchObject({ status: 'available', count: 1, actionEvents: 3 });
+		}
 	});
 
 	it('fails closed when indexed session candidates exceed the fixed scan budget', async () => {
