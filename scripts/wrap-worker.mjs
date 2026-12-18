@@ -120,5 +120,9 @@ if (!defaultExport.test(src)) {
 	process.exit(1);
 }
 const worker = src.replace(defaultExport, 'const worker_default = {');
-writeFileSync(dest, worker + handlers);
-console.log('wrap-worker: attached scheduled + queue handlers');
+const usageEntrypoint = readFileSync(
+	new URL('./lib/fleet-usage-aggregate.mjs', import.meta.url),
+	'utf8'
+);
+writeFileSync(dest, worker + handlers + '\n' + usageEntrypoint);
+console.log('wrap-worker: attached scheduled + queue handlers and private usage entrypoint');
