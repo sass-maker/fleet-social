@@ -343,6 +343,15 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 			const plan = await capture('/plan');
 			expect(plan).toEqual(
 				expect.arrayContaining([
+					expect.stringMatching(
+						/SEARCH sessions USING (?:COVERING )?INDEX sessions_expires_idx \(expires_at>\?\)/
+					),
+					expect.stringMatching(
+						/SEARCH d USING (?:COVERING )?INDEX drafts_user_updated_idx \(user_id=\? AND updated_at>\? AND updated_at<\?\)/
+					),
+					expect.stringMatching(
+						/SEARCH publish_targets USING (?:COVERING )?INDEX publish_targets_status_updated_idx \(status=\? AND updated_at>\? AND updated_at<\?\)/
+					),
 					expect.stringMatching(/SEARCH d USING INDEX sqlite_autoindex_drafts_1 \(id=\?\)/)
 				])
 			);
