@@ -282,7 +282,45 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 			)
 			.bind('history-user', 'history@example.invalid', 'synthetic', old, old)
 			.run();
+		await db.batch([
+			db
+				.prepare(
+					'INSERT INTO sessions (id,token,user_id,expires_at,mfa_verified,created_at,last_seen_at) VALUES (?,?,?,?,?,?,?)'
+				)
+				.bind('preanalyze-session', 'preanalyze-token', 'history-user', old, 1, old, old),
+			db
+				.prepare('INSERT INTO drafts (id,user_id,created_at,updated_at) VALUES (?,?,?,?)')
+				.bind('preanalyze-draft', 'history-user', old, old),
+			db
+				.prepare(
+					'INSERT INTO connections (id,user_id,platform,credentials_encrypted,created_at,updated_at) VALUES (?,?,?,?,?,?)'
+				)
+				.bind('history-conn', 'history-user', 'mastodon', 'synthetic', old, old),
+			db
+				.prepare(
+					'INSERT INTO publish_targets (id,draft_id,connection_id,status,approval_revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?)'
+				)
+				.bind(
+					'preanalyze-target',
+					'preanalyze-draft',
+					'history-conn',
+					'published',
+					'synthetic-revision',
+					old,
+					old
+				)
+		]);
 		await db.prepare('ANALYZE').run();
+		const statistics = () =>
+			db
+				.prepare(
+					"SELECT tbl,idx,stat FROM sqlite_stat1 WHERE tbl IN ('sessions','drafts','publish_targets') ORDER BY tbl,idx"
+				)
+				.all();
+		const beforeHistory = (await statistics()).results;
+		expect(beforeHistory.map((row) => row.tbl)).toEqual(
+			expect.arrayContaining(['sessions', 'drafts', 'publish_targets'])
+		);
 		await db.batch([
 			db
 				.prepare(
@@ -304,15 +342,10 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 				.bind(old),
 			db
 				.prepare(
-					'INSERT INTO connections (id,user_id,platform,credentials_encrypted,created_at,updated_at) VALUES (?,?,?,?,?,?)'
-				)
-				.bind('history-conn', 'history-user', 'mastodon', 'synthetic', old, old),
-			db
-				.prepare(
 					`
 				INSERT INTO publish_targets (id,draft_id,connection_id,status,approval_revision,created_at,updated_at)
 				SELECT id,id,'history-conn','published','synthetic-revision',?1,?1
-				FROM drafts WHERE user_id = 'history-user'
+				FROM drafts WHERE user_id = 'history-user' AND id LIKE 'old-draft-%'
 			`
 				)
 				.bind(old),
@@ -338,6 +371,8 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 					recent
 				)
 		]);
+		// The large inserts create stale statistics, not merely absent statistics.
+		expect((await statistics()).results).toEqual(beforeHistory);
 		for (const refreshStatistics of [false, true]) {
 			if (refreshStatistics) await db.prepare('ANALYZE').run();
 			const plan = await capture('/plan');
