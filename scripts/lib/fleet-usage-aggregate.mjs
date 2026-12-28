@@ -54,7 +54,57 @@ SELECT exceeded,
 FROM bounds
 `;
 
+// A provider can return success to a preempted attempt. Only the winning
+// attempt for the retained remote post counts. Group before filtering by
+// day so a retry cannot move an earlier delivery into yesterday.
+const fleetDailySql = `
+WITH attempts AS MATERIALIZED (
+	SELECT publish_target_id, started_at, finished_at,
+		CASE WHEN success = 1 AND json_valid(response_summary)
+			THEN CASE WHEN json_type(response_summary, '$.preempted') = 'false'
+				THEN json_extract(response_summary, '$.remotePostId') END
+		END AS remote_id
+	FROM publish_attempts LIMIT ${fleetUsageTableLimit + 1}
+), deliveries AS (
+	SELECT a.publish_target_id, min(a.finished_at) AS delivered,
+		min(typeof(a.started_at) = 'integer' AND typeof(a.finished_at) = 'integer'
+			AND a.started_at > 0 AND a.finished_at BETWEEN a.started_at AND ?3) AS valid
+	FROM attempts a
+	CROSS JOIN publish_targets t ON t.id = a.publish_target_id
+	CROSS JOIN drafts d ON d.id = t.draft_id
+	WHERE t.status = 'published' AND t.remote_post_id = a.remote_id AND a.remote_id <> ''
+		AND (length(trim(t.approval_revision)) > 0
+			OR (length(trim(d.approval_hash)) > 0 AND d.approved_at <= a.started_at))
+	GROUP BY a.publish_target_id
+)
+SELECT CASE WHEN (SELECT count(*) FROM attempts) <= ${fleetUsageTableLimit}
+	AND count(*) = count(CASE WHEN valid THEN 1 END)
+	THEN count(CASE WHEN delivered >= ?1 AND delivered < ?2 THEN 1 END)
+	END AS total
+FROM deliveries
+`;
+
 export class FleetSocialUsageAggregate extends FleetUsageWorkerEntrypoint {
+	async daily(...args) {
+		if (args.length || this.env.FLEET_USAGE_AGGREGATE_ENABLED !== '1' || !this.env.DB) return null;
+		const now = Date.now();
+		const offset = 19_800_000;
+		const day = 86_400_000;
+		const end = Math.floor((now + offset) / day) * day - offset;
+		try {
+			const date = new Date(end - day + offset).toISOString().slice(0, 10);
+			const row = await this.env.DB.prepare(fleetDailySql)
+				.bind(end - day, end, now)
+				.first();
+			const count = row?.total;
+			return Number.isSafeInteger(count) && count >= 0 && count <= fleetUsageTableLimit
+				? { date, count }
+				: null;
+		} catch {
+			return null;
+		}
+	}
+
 	async read(...args) {
 		const end = Date.now();
 		const start = end - fleetUsageWindowMs;

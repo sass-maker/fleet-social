@@ -16,6 +16,11 @@ const callerScript = `
 export default {
 	async fetch(request, env) {
 		const path = new URL(request.url).pathname;
+		if (path === '/daily') return Response.json(await env.SOURCE.daily());
+		if (path === '/daily-args') return Response.json(await env.SOURCE.daily('custom'));
+		if (path === '/daily-disabled') return Response.json(await env.DISABLED.daily());
+		if (path === '/daily-missing') return Response.json(await env.MISSING_SCHEMA.daily());
+		if (path === '/daily-reads') return Response.json(await env.PLAN.operations());
 		if (path === '/plan') return Response.json(await env.PLAN.plan());
 		const source = path === '/disabled' ? env.DISABLED :
 			path === '/missing-schema' ? env.MISSING_SCHEMA : env.SOURCE;
@@ -49,6 +54,22 @@ describe('private Fleet Social usage aggregate', () => {
 			readFileSync(worker, 'utf8') +
 			`
 export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
+	async operations() {
+		const db = this.env.DB;
+		let reads = 0, writes = 0;
+		const DB = { prepare(sql) {
+			return { bind(...args) {
+				return { async first() {
+					const result = await db.prepare(sql).bind(...args).all();
+					reads += 1;
+					writes += result.meta.rows_written;
+					return result.results[0];
+				} };
+			} };
+		} };
+		await FleetSocialUsageAggregate.prototype.daily.call({env:{DB,FLEET_USAGE_AGGREGATE_ENABLED:'1'}});
+		return {reads,writes};
+	}
 	async plan() {
 		const end = Date.now();
 		const result = await this.env.DB.prepare('EXPLAIN QUERY PLAN ' + fleetUsageSql)
@@ -145,6 +166,97 @@ export class FleetUsagePlanFixture extends FleetUsageWorkerEntrypoint {
 				actionEvents: null
 			});
 		}
+	});
+
+	it('exposes only the completed India day with one bounded read and no caller-controlled window', async () => {
+		const end = Math.floor((now + 19_800_000) / DAY) * DAY - 19_800_000;
+		const start = end - DAY;
+		const date = new Date(start + 19_800_000).toISOString().slice(0, 10);
+		for (const path of ['/daily-args', '/daily-disabled', '/daily-missing']) {
+			expect(await capture(path)).toBeNull();
+		}
+		expect(await capture('/daily')).toEqual({ date, count: 0 });
+		const attempts = db.prepare(
+			'INSERT INTO publish_attempts(id,publish_target_id,started_at,finished_at,success,response_summary) VALUES(?,?,?,?,?,?)'
+		);
+		const attempt = (
+			id: string,
+			target: string,
+			finished: number | null,
+			preempted = false,
+			success = 1,
+			remote = target
+		) =>
+			attempts.bind(
+				id,
+				target,
+				old,
+				finished,
+				success,
+				JSON.stringify({ preempted, remotePostId: remote })
+			);
+		await db.batch([
+			db.prepare(
+				"INSERT INTO users (id,email,password_hash,created_at,updated_at) VALUES ('user','test@example.invalid','fixture',1,1)"
+			),
+			db.prepare(
+				"INSERT INTO connections (id,user_id,platform,credentials_encrypted,created_at,updated_at) VALUES ('conn','user','mastodon','fixture',1,1)"
+			),
+			...[
+				'start',
+				'end',
+				'before',
+				'retry',
+				'failed',
+				'preempted',
+				'wrong',
+				'missing',
+				'legacy',
+				'pending'
+			].flatMap((id) => [
+				db
+					.prepare(
+						"INSERT INTO drafts(id,user_id,base_body,approved_at,approval_hash,created_at,updated_at) VALUES (?,'user','fixture',1,?,1,1)"
+					)
+					.bind(id, id === 'legacy' ? 'approved' : null),
+				db
+					.prepare(
+						"INSERT INTO publish_targets(id,draft_id,connection_id,remote_post_id,status,approval_revision,created_at,updated_at) VALUES (?,?,'conn',?,?,?,1,1)"
+					)
+					.bind(
+						id,
+						id,
+						id,
+						id === 'pending' ? 'pending' : 'published',
+						['legacy', 'missing'].includes(id) ? null : 'approved'
+					)
+			]),
+			attempt('a', 'start', start),
+			attempt('b', 'end', end),
+			attempt('c', 'before', start - 1),
+			attempt('d', 'before', start + 1),
+			attempt('e', 'retry', start + 100),
+			attempt('f', 'retry', start + 200),
+			attempt('g', 'failed', start, false, 0),
+			attempt('h', 'preempted', start, true),
+			attempt('i', 'wrong', start, false, 1, 'other'),
+			attempt('j', 'missing', start),
+			attempt('k', 'legacy', end - 1),
+			attempt('l', 'pending', start)
+		]);
+		expect(await capture('/daily')).toEqual({ date, count: 3 });
+		expect(await capture('/daily-reads')).toEqual({ reads: 1, writes: 0 });
+		await attempt('invalid', 'start', null).run();
+		expect(await capture('/daily')).toBeNull();
+		await db.prepare("DELETE FROM publish_attempts WHERE id='invalid'").run();
+		await db
+			.prepare(
+				`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < 5001)
+			INSERT INTO publish_attempts(id,publish_target_id,started_at,success)
+			SELECT 'overflow-' || i, 'start', 1, 0 FROM seq`
+			)
+			.run();
+		expect(await capture('/daily')).toBeNull();
 	});
 
 	it('reports an empty retained ledger as unknown rather than inactive', async () => {
