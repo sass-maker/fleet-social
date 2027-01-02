@@ -42,6 +42,13 @@ const groups = [
 ];
 const views = new Map(groups);
 
+/** @param {Tool['inputSchema']} schema */
+function nested(schema) {
+	const copy = { ...schema };
+	delete copy.$schema;
+	return copy;
+}
+
 /** @param {Tool[]} registered */
 function discovery(registered) {
 	const remaining = new Map(registered.map((tool) => [tool.name, tool]));
@@ -55,8 +62,8 @@ function discovery(registered) {
 			const member = remaining.get(target);
 			if (!member || member.annotations?.readOnlyHint !== true) continue;
 			remaining.delete(target);
-			properties[key] = { ...member.inputSchema, description: member.description };
-			if (member.outputSchema) outputs.push(member.outputSchema);
+			properties[key] = { ...nested(member.inputSchema), description: member.description };
+			if (member.outputSchema) outputs.push(nested(member.outputSchema));
 		}
 		const size = Object.keys(properties).length;
 		if (size)
@@ -126,7 +133,7 @@ export class FleetSocialMcp extends McpServer {
 				return transport.start();
 			},
 			send(message, options) {
-				if ('result' in message && Array.isArray(message.result.tools)) {
+				if ('result' in message && Array.isArray(message.result?.tools)) {
 					return transport.send(
 						{ ...message, result: { ...message.result, tools: discovery(message.result.tools) } },
 						options

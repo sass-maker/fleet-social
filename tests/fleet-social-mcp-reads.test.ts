@@ -149,6 +149,11 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 		await client.connect(clientTransport);
 		const tools = (await client.listTools()).tools;
 		expect(tools.length).toBe(4);
+		for (const tool of tools.filter((t) => t.annotations?.readOnlyHint)) {
+			expect(JSON.stringify(tool.inputSchema.properties)).not.toContain('"$schema"');
+			expect(JSON.stringify(tool.outputSchema ?? {})).not.toContain('"$schema"');
+			expect(JSON.stringify(tool)).not.toContain('"$ref"');
+		}
 		expect(
 			tools.filter((tool) => tool.annotations?.readOnlyHint === false).map((tool) => tool.name)
 		).toEqual(['schedule_approved_draft']);
