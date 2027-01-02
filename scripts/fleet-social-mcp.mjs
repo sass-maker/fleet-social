@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { FleetSocialMcp } from './fleet-social-mcp-views.mjs';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { registerFleetSocialWorkspaceReads } from './fleet-social-mcp-reads.mjs';
@@ -146,7 +146,7 @@ function message(text, isError = false) {
  * @param {string} instructions
  */
 function createFleetSocialServer(instructions) {
-	const server = new McpServer({ name: 'fleet-social', version: '0.3.0' }, { instructions });
+	const server = new FleetSocialMcp({ name: 'fleet-social', version: '0.3.0' }, { instructions });
 	server.registerTool(
 		'validate_fleet_social_copy',
 		{
@@ -292,7 +292,7 @@ export function buildFleetSocialMcp({
 	const server = createFleetSocialServer(
 		[
 			token &&
-				'Use get_draft_approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social. Use get_approved_schedule_receipt to read schedule status for that same current approval revision.',
+				'Use read_schedule_approval with approval before scheduling. The owner approves the saved copy, media and exact destinations in Fleet Social. Use its receipt option to read schedule status for that same current approval revision.',
 			readToken &&
 				'Read Fleet Social draft summaries, deliveries, insights and connected accounts for the account that granted read access.',
 			intakeToken &&

@@ -52,12 +52,7 @@ it('creates one reviewable draft through the real route and preserves it on repe
 		await server.connect(serverTransport);
 		await client.connect(clientTransport);
 		const { tools } = await client.listTools();
-		expect(tools.map((tool) => tool.name)).toEqual([
-			'validate_fleet_social_copy',
-			'preflight_fleet_social_media',
-			'preflight_fleet_social_draft',
-			TOOL
-		]);
+		expect(tools.map((tool) => tool.name)).toEqual(['check_fleet_social', TOOL]);
 		expect(tools.find((tool) => tool.name === TOOL)?.annotations).toMatchObject({
 			readOnlyHint: false,
 			destructiveHint: false,
@@ -138,9 +133,9 @@ it('rejects unexpected receipt identity and combining read and intake credential
 		await client.connect(clientTransport);
 		const { tools } = await client.listTools();
 		expect(tools.map((tool) => tool.name)).toEqual(
-			expect.arrayContaining(['get_draft_approval', TOOL])
+			expect.arrayContaining(['read_schedule_approval', TOOL])
 		);
-		expect(tools.some((tool) => tool.name === 'list_fleet_social_drafts')).toBe(false);
+		expect(tools.some((tool) => tool.name === 'read_fleet_social')).toBe(false);
 		const result = await client.callTool({ name: TOOL, arguments: intake });
 		expect(result).toMatchObject({ isError: true });
 		expect(JSON.stringify(result)).not.toContain('private response body');

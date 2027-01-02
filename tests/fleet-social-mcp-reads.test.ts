@@ -148,14 +148,14 @@ it('returns owner-scoped, bounded workspace data over MCP with its own credentia
 		await server.connect(serverTransport);
 		await client.connect(clientTransport);
 		const tools = (await client.listTools()).tools;
-		expect(tools.length).toBe(11);
+		expect(tools.length).toBe(4);
 		expect(
 			tools.filter((tool) => tool.annotations?.readOnlyHint === false).map((tool) => tool.name)
 		).toEqual(['schedule_approved_draft']);
 
 		const draftResult = await client.callTool({
-			name: 'list_fleet_social_drafts',
-			arguments: { limit: 1 }
+			name: 'read_fleet_social',
+			arguments: { drafts: { limit: 1 } }
 		});
 		const [saved] = await db
 			.select({ updatedAt: drafts.updatedAt })
@@ -315,7 +315,7 @@ it('exposes no scheduling tools when configured only with a read key', async () 
 	await client.connect(clientTransport);
 	try {
 		const tools = (await client.listTools()).tools;
-		expect(tools).toHaveLength(8);
+		expect(tools).toHaveLength(2);
 		expect(tools.every((tool) => tool.annotations?.readOnlyHint === true)).toBe(true);
 	} finally {
 		await client.close();

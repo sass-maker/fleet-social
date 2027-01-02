@@ -60,24 +60,17 @@ it('reads approval and forwards only the approved delivery through the MCP proto
 	try {
 		const list = await client.listTools();
 		expect(list.tools.map((tool) => tool.name)).toEqual([
-			'validate_fleet_social_copy',
-			'preflight_fleet_social_media',
-			'preflight_fleet_social_draft',
-			'list_fleet_social_drafts',
-			'get_fleet_social_draft',
-			'list_fleet_social_delivery_queue',
-			'get_fleet_social_delivery_insights',
-			'list_fleet_social_connections',
-			'get_draft_approval',
-			'schedule_approved_draft',
-			'get_approved_schedule_receipt'
+			'check_fleet_social',
+			'read_fleet_social',
+			'read_schedule_approval',
+			'schedule_approved_draft'
 		]);
 		expect(
-			list.tools.find((tool) => tool.name === 'get_approved_schedule_receipt')?.annotations
+			list.tools.find((tool) => tool.name === 'read_schedule_approval')?.annotations
 		).toMatchObject({ readOnlyHint: true, idempotentHint: true, openWorldHint: false });
 		const read = await client.callTool({
-			name: 'get_draft_approval',
-			arguments: { draftId: schedule.draftId }
+			name: 'read_schedule_approval',
+			arguments: { approval: { draftId: schedule.draftId } }
 		});
 		expect(read.structuredContent).toEqual({ approval });
 		expect(fetchImpl.mock.calls[0][0].toString()).toBe(
@@ -158,12 +151,9 @@ it('continues to accept existing schedule-scoped API keys', async () => {
 	await client.connect(clientTransport);
 	try {
 		expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
-			'validate_fleet_social_copy',
-			'preflight_fleet_social_media',
-			'preflight_fleet_social_draft',
-			'get_draft_approval',
-			'schedule_approved_draft',
-			'get_approved_schedule_receipt'
+			'check_fleet_social',
+			'read_schedule_approval',
+			'schedule_approved_draft'
 		]);
 	} finally {
 		await client.close();
@@ -212,11 +202,7 @@ it('checks platform copy limits locally and exposes no account tools in offline 
 	try {
 		const tool = 'validate_fleet_social_copy';
 		const list = await client.listTools();
-		expect(list.tools.map((entry) => entry.name)).toEqual([
-			tool,
-			'preflight_fleet_social_media',
-			'preflight_fleet_social_draft'
-		]);
+		expect(list.tools.map((entry) => entry.name)).toEqual(['check_fleet_social']);
 		expect(list.tools[0].annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
 		const text = 'a'.repeat(301);
 		const result = await client.callTool({
@@ -251,7 +237,9 @@ it('checks whole drafts by destination, with the composer’s thread and attachm
 	await client.connect(clientTransport);
 	try {
 		const name = 'preflight_fleet_social_draft';
-		const tool = (await client.listTools()).tools.find((tool) => tool.name === name);
+		const tool = (await client.listTools()).tools.find(
+			(tool) => tool.name === 'check_fleet_social'
+		);
 		expect(tool?.annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
 		const firstPost = 'a'.repeat(280);
 		const result = await client.callTool({
@@ -385,7 +373,9 @@ it('preflights media format and byte size through the offline MCP connection', a
 	await client.connect(clientTransport);
 	const tool = 'preflight_fleet_social_media';
 	try {
-		const media = (await client.listTools()).tools.find(({ name }) => name === tool);
+		const media = (await client.listTools()).tools.find(
+			({ name }) => name === 'check_fleet_social'
+		);
 		expect(media?.annotations).toMatchObject({
 			readOnlyHint: true,
 			idempotentHint: true,
@@ -435,6 +425,47 @@ it('preflights media format and byte size through the offline MCP connection', a
 			arguments: { files: [{ mime: 'image/png', sizeBytes: 100, filePath: '/tmp/sample.png' }] }
 		});
 		expect(invalidPathInput.isError).toBe(true);
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
+
+it('keeps offline checks local, accepts cached names and rejects ambiguous choices', async () => {
+	const server = buildFleetSocialOfflineMcp();
+	const client = new Client({ name: 'fleet-social-discovery-test', version: '1' });
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	await server.connect(serverTransport);
+	await client.connect(clientTransport);
+	try {
+		const [tool] = (await client.listTools()).tools;
+		expect(tool.inputSchema).toMatchObject({
+			minProperties: 1,
+			maxProperties: 1,
+			additionalProperties: false
+		});
+		expect(Object.keys(tool.inputSchema.properties ?? {})).toEqual(['copy', 'media', 'draft']);
+		const copy = { text: 'Short example' };
+		const old = await client.callTool({ name: 'validate_fleet_social_copy', arguments: copy });
+		expect(old.isError).toBeFalsy();
+		expect(await client.callTool({ name: tool.name, arguments: { copy } })).toEqual(old);
+		for (const args of [
+			{},
+			{ copy, media: {} },
+			{ copy: null },
+			{ constructor: {} },
+			{ schedule_approved_draft: {} }
+		]) {
+			await expect(client.callTool({ name: tool.name, arguments: args })).rejects.toMatchObject({
+				code: -32602
+			});
+		}
+		expect(
+			await client.callTool({
+				name: 'read_schedule_approval',
+				arguments: { approval: { draftId: 'draft' } }
+			})
+		).toMatchObject({ isError: true });
 	} finally {
 		await client.close();
 		await server.close();
